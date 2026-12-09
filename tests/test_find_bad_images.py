@@ -499,4 +499,6 @@ def test_external_tools_accepts_relative_and_dotdot_paths(tmp_path, monkeypatch)
     monkeypatch.setattr(fbi.validation.subprocess, 'run', fake_run)
     ok, msg = fbi.try_external_tools('photo..jpg')
     assert ok and 'skipped' not in msg
-    assert all(os.path.isabs(c[-1]) for c in calls)
+    assert all(os.path.isabs(c[-1].removeprefix('jpeg:')) for c in calls)
+    # ImageMagick must be told the decoder, not left to sniff the content
+    assert [c[-1].startswith('jpeg:') for c in calls if c[0] == 'identify'] == [True]

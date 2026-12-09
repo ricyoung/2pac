@@ -52,8 +52,12 @@ python ratfinder.py check broken.jpg --check-visual
 # Hide a message
 python 2pac.py hide --image photo.png --data "secret message" --output out.png
 
-# Encrypted (AES-256-GCM, Argon2id key derivation)
-python 2pac.py hide --image photo.png --data "secret" --password hunter2 --output out.png
+# Encrypted (AES-256-GCM, Argon2id key derivation). --password with no value
+# prompts without echo, so the password stays out of your shell history
+python 2pac.py hide --image photo.png --data "secret" --password --output out.png
+
+# Keep the secret off the command line too: read it from a file or stdin
+python 2pac.py hide --image photo.png --data-file note.txt --password --output out.png
 
 # LSB matching: invisible to RS / SPA / WS / chi-square detectors
 python 2pac.py hide --image photo.png --data "secret" --matching --output out.png
@@ -69,7 +73,8 @@ python 2pac.py hide --image photo.png --data "secret" --rdh --output out.png
 
 # Extract
 python 2pac.py extract --image out.png
-python 2pac.py extract --image out.png --password hunter2
+python 2pac.py extract --image out.png --password            # prompts
+TWOPAC_PASSWORD=hunter2 python 2pac.py extract --image out.png --password   # for scripts
 python 2pac.py extract --image out.png --password key --scatter
 python 2pac.py extract --image out.png --rdh --restore original.png
 python 2pac.py extract --image out.jpg --dct
@@ -78,7 +83,10 @@ python 2pac.py extract --image out.jpg --dct
 **Key details:**
 - Output is always PNG. JPEG compression destroys LSB/RDH data; DCT mode survives a JPEG re-save at quality ~95
 - Passwords use **AES-256-GCM** with an **Argon2id**-derived key (RFC 9106 parameters). A wrong password is reported as wrong instead of returning garbage, and tampering is detected. The password adds a 48-byte envelope to the payload
-- Images made with older versions of 2PAC (XOR encryption, SHA-256 scatter seed) still extract
+- `--password VALUE` still works, but the value is visible in shell history and to other users of the machine through the process list
+- If you give a password and the image holds an **unencrypted** payload, extraction refuses it: anyone can write an unencrypted payload, so it must not pass as one protected by your password
+- Images made with older versions of 2PAC (XOR encryption, SHA-256 scatter seed) still extract. XOR-protected text is shown with a warning, because that scheme is weak and cannot detect tampering
+- **What a password does not hide:** every payload starts with a fixed `2PAC` marker and its length, unencrypted. Without `--scatter`, anyone can read the first few pixels and confirm that a payload exists and how long it is. The password protects the content, not the fact that something is hidden
 - 1–4 bits per channel: 1 is invisible, 4 gives more capacity but is visible in smooth areas
 - A 1000×1000 image with 1 bit/channel hides ~375 KB
 - **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching defeats all four structural detectors on photographs
@@ -187,6 +195,8 @@ python app.py              # Browser UI at http://localhost:7860
 ```
 
 Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.space)
+
+The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWOPAC_MAX_PIXELS`) and batch checks to 50 files, because image work costs memory by decoded size, not upload size. The command-line tools have no such limit.
 
 ---
 

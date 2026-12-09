@@ -69,15 +69,25 @@ class StegEmbedder:
         return sp.decrypt(encrypted_data, password).decode('utf-8', errors='replace')
 
     def _pixel_order(self, n: int, password: Optional[str], scatter: bool, legacy: bool = False):
-        """Sequential indices, or a password-seeded permutation when scattering."""
+        """None for sequential order, or a password-seeded permutation when scattering.
+
+        Sequential order is a plain slice (see ``_first``): building an index
+        array for every pixel cost gigabytes on large images, which a small,
+        highly compressible upload could trigger.
+        """
         if not scatter:
-            return np.arange(n)
+            return None
         seed = sp.legacy_scatter_seed(password) if legacy else sp.scatter_seed(password)
         return np.random.default_rng(seed).permutation(n)
 
     # ------------------------------------------------------------------
     # Bit I/O (vectorised)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _first(order, n_pix: int):
+        """Index for the first ``n_pix`` positions in embedding order."""
+        return slice(0, n_pix) if order is None else order[:n_pix]
 
     @staticmethod
     def _write_bits(flat: np.ndarray, order: np.ndarray, bits: np.ndarray,
@@ -88,7 +98,7 @@ class StegEmbedder:
         stream = np.concatenate([bits, np.zeros(pad, dtype=np.uint8)]).reshape(n_pix, k)
         value = (stream.astype(np.int16) << np.arange(k, dtype=np.int16)).sum(axis=1)
 
-        idx = order[:n_pix]
+        idx = StegEmbedder._first(order, n_pix)
         vals = flat[idx].astype(np.int16)
 
         if matching:
@@ -109,7 +119,7 @@ class StegEmbedder:
     @staticmethod
     def _read_bits(flat: np.ndarray, order: np.ndarray, n_bits: int, k: int) -> np.ndarray:
         n_pix = -(-n_bits // k)
-        vals = flat[order[:n_pix]].astype(np.uint8)
+        vals = flat[StegEmbedder._first(order, n_pix)].astype(np.uint8)
         bits = (vals[:, None] >> np.arange(k, dtype=np.uint8)) & 1
         return bits.reshape(-1)[:n_bits].astype(np.uint8)
 
@@ -229,7 +239,7 @@ class StegEmbedder:
                     text = sp.decode_body(flag, body, checksum, password)
                 except sp.PayloadError as e:
                     return False, str(e), ""
-                return True, f"Successfully extracted {length} bytes", text
+                return True, sp.success_message(flag, length), text
 
             if scatter:
                 last_error += " — check the password and scatter setting"

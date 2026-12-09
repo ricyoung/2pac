@@ -11,6 +11,7 @@ Usage:
 
 import argparse
 import os
+import getpass
 import sys
 
 from steg_embedder import StegEmbedder
@@ -18,7 +19,45 @@ from dct_steg import DctStegEmbedder
 from rdh_embedder import RdhEmbedder
 
 
+_PROMPT = object()   # --password given without a value
+
+
+def resolve_password(value, confirm=False):
+    """Turn the --password argument into a password (or None).
+
+    ``--password VALUE`` still works, but the value is visible in the shell
+    history and to other users through the process list. ``--password``
+    alone reads $TWOPAC_PASSWORD, or prompts without echo.
+    """
+    if value is not _PROMPT:
+        return value
+    env = os.environ.get('TWOPAC_PASSWORD')
+    if env:
+        return env
+    try:
+        password = getpass.getpass('Password: ')
+        if confirm and getpass.getpass('Repeat password: ') != password:
+            raise SystemExit('Passwords do not match.')
+    except EOFError:
+        raise SystemExit('No terminal to ask for the password on; set TWOPAC_PASSWORD instead.')
+    if not password:
+        raise SystemExit('Empty password.')
+    return password
+
+
+def read_secret(args):
+    """The text to hide: --data, or --data-file (``-`` reads stdin)."""
+    if args.data is not None:
+        return args.data
+    if args.data_file == '-':
+        return sys.stdin.read()
+    with open(args.data_file, encoding='utf-8') as f:
+        return f.read()
+
+
 def cmd_hide(args):
+    args.password = resolve_password(args.password, confirm=True)
+    args.data = read_secret(args)
     output = args.output or os.path.splitext(args.image)[0] + '_stego.png'
 
     if args.rdh:
@@ -49,6 +88,7 @@ def cmd_hide(args):
 
 
 def cmd_extract(args):
+    args.password = resolve_password(args.password)
     if args.rdh:
         embedder = RdhEmbedder()
         restore = getattr(args, 'restore', None)
@@ -83,9 +123,15 @@ def main():
 
     p_hide = sub.add_parser('hide', help='Hide data inside an image')
     p_hide.add_argument('--image', required=True, help='Input image path')
-    p_hide.add_argument('--data', required=True, help='Text to hide')
+    secret = p_hide.add_mutually_exclusive_group(required=True)
+    secret.add_argument('--data', help='Text to hide (visible in shell history; prefer --data-file)')
+    secret.add_argument('--data-file', metavar='PATH',
+                        help='Read the text to hide from a UTF-8 file, or "-" for stdin')
     p_hide.add_argument('--output', help='Output path (default: <input>_stego.png)')
-    p_hide.add_argument('--password', help='Encrypt with AES-256-GCM (Argon2id key derivation)')
+    p_hide.add_argument('--password', nargs='?', const=_PROMPT,
+                        help='Encrypt with AES-256-GCM (Argon2id key derivation). Give --password '
+                             'with no value to be prompted (or to use $TWOPAC_PASSWORD); a value on '
+                             'the command line is visible in shell history and the process list')
     p_hide.add_argument('--dct', action='store_true',
                         help='Hide in DCT coefficients: lower capacity, survives JPEG re-save at quality ~95')
     p_hide.add_argument('--bits', type=int, default=1, choices=range(1, 5), metavar='{1-4}',
@@ -99,7 +145,9 @@ def main():
 
     p_ext = sub.add_parser('extract', help='Extract hidden data from an image')
     p_ext.add_argument('--image', required=True, help='Image to extract from')
-    p_ext.add_argument('--password', help='Decryption password')
+    p_ext.add_argument('--password', nargs='?', const=_PROMPT,
+                       help='Decryption password. Give --password with no value to be prompted '
+                            '(or to use $TWOPAC_PASSWORD)')
     p_ext.add_argument('--dct', action='store_true', help='DCT extraction (default: LSB)')
     p_ext.add_argument('--bits', type=int, default=1, choices=range(1, 5), metavar='{1-4}',
                        help='LSB bits per channel (default: 1)')

@@ -195,7 +195,7 @@ class RdhEmbedder:
             except sp.PayloadError as exc:
                 return False, str(exc), ""
 
-            return True, f"Successfully extracted {data_length} bytes", data_str
+            return True, sp.success_message(flag, data_length), data_str
 
         except Exception as exc:
             return False, f"Error extracting data: {exc}", ""

@@ -7,8 +7,13 @@ Two tools:
   - RAT Finder: detect steganography, find corrupt images
 """
 
+import atexit
+import math
 import os
+import re
+import shutil
 import tempfile
+import warnings
 
 import gradio as gr
 import numpy as np
@@ -27,7 +32,78 @@ lsb = StegEmbedder()
 dct = DctStegEmbedder()
 rdh = RdhEmbedder()
 
-SAMPLE_DIR = os.path.join(tempfile.gettempdir(), '2pac_samples')
+# --- Limits for the public app -------------------------------------------
+# Image work costs memory in proportion to the decoded pixel count, not the
+# upload size: a 500 KB flat PNG can decode to 169 MP and several gigabytes.
+# Every handler checks these before doing any work. Use the CLI for bigger
+# images.
+MAX_PIXELS = int(os.environ.get('TWOPAC_MAX_PIXELS', 25_000_000))
+MAX_FILE_MB = int(os.environ.get('TWOPAC_MAX_FILE_MB', 25))
+MAX_BATCH_FILES = 50
+MAX_FRAME_PIXELS = 4 * MAX_PIXELS      # animated images: frames x pixels
+
+# Pillow raises DecompressionBombError above twice this value. Gradio decodes
+# gr.Image uploads itself, before our handlers run, so the limit must be
+# global to the process.
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS // 2
+warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+
+# Private (0700) directory: a fixed name in the shared temp dir could be
+# pre-created or symlinked by another local user.
+SAMPLE_DIR = tempfile.mkdtemp(prefix='2pac_samples_')
+atexit.register(shutil.rmtree, SAMPLE_DIR, ignore_errors=True)
+
+
+def _too_big(pixels=None):
+    size = f"has **{pixels / 1e6:.1f} megapixels**" if pixels else "is too large"
+    return (f"{_badge('TOO LARGE', 'red')}\n\n"
+            f"This image {size}; the web app accepts up to "
+            f"**{MAX_PIXELS / 1e6:.0f} MP**. Use the command-line tools for larger images.")
+
+
+def _upload_problem(path):
+    """Return an error message if an uploaded file is over the limits, else None."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return f"{_badge('ERROR', 'red')}\n\nCould not read the uploaded file."
+    if size > MAX_FILE_MB * 1024 * 1024:
+        return (f"{_badge('TOO LARGE', 'red')}\n\nThis file is **{size / 1e6:.1f} MB**; "
+                f"the web app accepts up to **{MAX_FILE_MB} MB**.")
+    try:
+        with Image.open(path) as img:
+            pixels = img.width * img.height
+            frames = getattr(img, 'n_frames', 1)
+    except Image.DecompressionBombError:
+        return _too_big()
+    except Exception:
+        return None     # not decodable: let the handler report that itself
+    if pixels > MAX_PIXELS:
+        return _too_big(pixels)
+    if pixels * frames > MAX_FRAME_PIXELS:
+        return (f"{_badge('TOO LARGE', 'red')}\n\nThis animation has {frames:,} frames; "
+                "that is too much to decode in the web app.")
+    return None
+
+
+def _array_problem(image):
+    """Same limit for images Gradio already decoded to an array."""
+    pixels = int(image.shape[0]) * int(image.shape[1])
+    return _too_big(pixels) if pixels > MAX_PIXELS else None
+
+
+def _fenced(text):
+    """A Markdown code block that ``text`` cannot break out of.
+
+    Extracted text comes from the image, which may be hostile. A plain
+    ``` fence can be closed from inside, letting the payload add links and
+    remote images to the page. The fence used here is longer than any run
+    of backticks in the text.
+    """
+    text = str(text)
+    longest = max((len(run) for run in re.findall(r'`+', text)), default=0)
+    fence = '`' * max(3, longest + 1)
+    return f"{fence}text\n{text}\n{fence}"
 
 
 def _save_numpy_image(image, suffix='.png'):
@@ -234,7 +310,7 @@ def start_here_demo(secret_text):
             f"Only **{changed:,} of {total:,}** pixel values changed ({pct:.1f}%), each by exactly 1.\n\n"
             f"The third image shows the difference amplified 255× — that's your secret, made visible.\n\n"
             f"**Step 3 — Extracted back:**\n\n"
-            f"```text\n{extracted}\n```"
+            f"{_fenced(extracted)}"
         )
         return image, stego, diff_amplified, result
     except Exception as e:
@@ -247,6 +323,9 @@ def visualize_bit_layers(image, channel):
     """Extract and display all 8 bit planes for a selected channel."""
     if image is None:
         return None, "Upload an image first."
+    problem = _array_problem(image)
+    if problem:
+        return None, problem
 
     channel_idx = {'Red': 0, 'Green': 1, 'Blue': 2}.get(channel, 1)
     channel_name = channel.lower()
@@ -255,6 +334,10 @@ def visualize_bit_layers(image, channel):
     if arr.ndim == 2:
         arr = np.stack([arr] * 3, axis=-1)
     ch = arr[:, :, channel_idx]
+    # The grid is 8x the input, so show large images at reduced size
+    # (every Nth pixel; bit planes keep their look).
+    step = max(1, math.ceil(math.sqrt(ch.size / 1_000_000)))
+    ch = ch[::step, ::step]
 
     h, w = ch.shape
     cell_h, cell_w = h, w
@@ -277,6 +360,7 @@ def visualize_bit_layers(image, channel):
         f"Notice how it looks like random noise — that's what makes LSB steganography hard to see.\n\n"
         f"Higher bits show the actual image structure. "
         f"Bits 6–7 carry most of the visual information."
+        + (f"\n\n*Large image: showing every {step}th pixel.*" if step > 1 else "")
     )
     return grid, info
 
@@ -284,6 +368,9 @@ def visualize_bit_layers(image, channel):
 def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matching=False):
     if image is None:
         return None, None, "Upload an image first."
+    problem = _array_problem(image)
+    if problem:
+        return None, None, problem
     if not secret_text or not secret_text.strip():
         return None, None, "Enter text to hide."
 
@@ -333,6 +420,9 @@ def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matc
 def hide_dct(image, secret_text, password):
     if image is None:
         return None, None, "Upload an image first."
+    problem = _array_problem(image)
+    if problem:
+        return None, None, problem
     if not secret_text or not secret_text.strip():
         return None, None, "Enter text to hide."
 
@@ -368,6 +458,9 @@ def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
     path = _file_path(file_obj)
     if not path:
         return "Upload an image first."
+    problem = _upload_problem(path)
+    if problem:
+        return problem
 
     try:
         pwd = password if password else None
@@ -388,7 +481,8 @@ def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
                 "image was re-saved (only DCT survives JPEG)."
             )
 
-        return f"{_badge('EXTRACTED', 'green')}\n\n```text\n{data}\n```"
+        caution = f"{_badge('CAUTION', 'yellow')} {msg}\n\n" if 'WARNING' in msg else ""
+        return f"{_badge('EXTRACTED', 'green')}\n\n{caution}{_fenced(data)}"
     except Exception as e:
         return f"{_badge('ERROR', 'red')}\n\n{str(e)}"
 
@@ -427,6 +521,9 @@ def detect_stego(file_obj, sensitivity):
     path = _file_path(file_obj)
     if not path:
         return None, None, "Upload an image to analyze."
+    problem = _upload_problem(path)
+    if problem:
+        return None, None, problem
 
     try:
         sens = slider_to_sensitivity(sensitivity)
@@ -479,6 +576,9 @@ def validate_image(file_obj, sensitivity, check_visual):
     path = _file_path(file_obj)
     if not path:
         return "Upload an image to check."
+    problem = _upload_problem(path)
+    if problem:
+        return problem
 
     try:
         sens = slider_to_sensitivity(sensitivity)
@@ -506,11 +606,18 @@ def batch_validate(files, sensitivity, check_visual):
     if not files:
         return [], "Upload one or more image files."
 
+    if len(files) > MAX_BATCH_FILES:
+        return [], f"Too many files: the web app checks up to **{MAX_BATCH_FILES}** at a time."
+
     rows = []
     sens = slider_to_sensitivity(sensitivity)
     for file_obj in files:
         path = _file_path(file_obj)
         name = os.path.basename(path) if path else "unknown"
+        if not path or _upload_problem(path):
+            rows.append([name, "Skipped", f"Over the web app's size limits "
+                         f"({MAX_FILE_MB} MB, {MAX_PIXELS / 1e6:.0f} MP)", "Use the command-line scanner"])
+            continue
         try:
             valid = find_bad_images.is_valid_image(path, thorough=True,
                                                    sensitivity=sens,
@@ -996,4 +1103,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
 
 
 if __name__ == "__main__":
-    demo.launch(theme=dark_noir, ssr_mode=False)
+    # max_size bounds the backlog; max_file_size rejects big uploads before
+    # they are written to disk.
+    demo.queue(max_size=32)
+    demo.launch(theme=dark_noir, ssr_mode=False, max_file_size=f"{MAX_FILE_MB}mb")

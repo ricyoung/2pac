@@ -268,7 +268,10 @@ def try_external_tools(file_path):
         pass
 
     try:
-        result = subprocess.run(['identify', '-verbose', abs_path],
+        # "jpeg:" pins the decoder. Without it ImageMagick picks one from the
+        # file's content, so a file with a .jpg name could be handed to a
+        # riskier parser (SVG, MVG, PostScript via Ghostscript).
+        result = subprocess.run(['identify', '-verbose', 'jpeg:' + abs_path],
                                 capture_output=True, text=True, timeout=5)
         checked = True
         if result.returncode != 0:

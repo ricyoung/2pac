@@ -639,3 +639,23 @@ class TestReviewFixes:
         Image.new('RGB', (5, 5), (100, 100, 100)).save(src)
         ok, msg, _ = StegEmbedder().embed_data(str(src), '', str(tmp_path / 'out.png'))
         assert not ok and 'too small' in msg
+
+
+class TestSecurityHardening:
+    def test_unencrypted_payload_rejected_when_password_given(self, temp_png_path, tmp_path):
+        """A forged plain payload must not pass as password-protected."""
+        out = str(tmp_path / 'forged.png')
+        emb = StegEmbedder()
+        assert emb.embed_data(temp_png_path, 'Wire the money to account 12345', out)[0]
+        ok, msg, text = emb.extract_data(out, password='shared-secret')
+        assert not ok and text == '' and 'NOT encrypted' in msg
+        # still readable the honest way
+        assert emb.extract_data(out)[2] == 'Wire the money to account 12345'
+
+    def test_legacy_xor_payload_is_flagged_unauthenticated(self):
+        assert 'WARNING' in stego_payload.success_message(stego_payload.FLAG_XOR_LEGACY, 5)
+        assert 'WARNING' not in stego_payload.success_message(stego_payload.FLAG_AEAD, 5)
+
+    def test_sequential_order_allocates_no_index_array(self):
+        # An index per pixel cost gigabytes on large (highly compressible) images.
+        assert StegEmbedder()._pixel_order(10 ** 9, None, scatter=False) is None

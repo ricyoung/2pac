@@ -156,6 +156,13 @@ def decode_body(flag: int, body: bytes, checksum: bytes, password: Optional[str]
     if hashlib.md5(body).digest()[:8] != checksum:
         raise PayloadError("Data corruption detected (checksum mismatch)")
     if flag == FLAG_PLAIN:
+        if password:
+            # Anyone can write an unencrypted payload. Returning it to a
+            # reader who supplied the shared password would let a forged
+            # message pass as one protected by that password.
+            raise PayloadError(
+                "This payload is NOT encrypted, so it was not protected by your password "
+                "and anyone could have written it. Extract without a password to read it.")
         return body.decode('utf-8', errors='replace')
     if not password:
         raise PayloadError("Data is encrypted but no password provided")
@@ -164,6 +171,15 @@ def decode_body(flag: int, body: bytes, checksum: bytes, password: Optional[str]
     if flag == FLAG_XOR_LEGACY:
         return xor_legacy(body, password).decode('utf-8', errors='replace')
     raise PayloadError(f"Unknown payload flag {flag}")
+
+
+def success_message(flag: int, length: int) -> str:
+    """Status line for a successful extraction, with a warning where due."""
+    msg = f"Successfully extracted {length} bytes"
+    if flag == FLAG_XOR_LEGACY:
+        msg += (" (WARNING: legacy XOR protection - weak and not authenticated; "
+                "the text may have been altered. Re-hide it with the current version)")
+    return msg
 
 
 # ----------------------------------------------------------------------

@@ -209,14 +209,21 @@ class DctStegEmbedder:
     ) -> Tuple[bool, str, str]:
         try:
             with Image.open(image_path) as img:
-                rgb = np.array(img.convert('RGB'), dtype=np.float64)
+                rgb = np.asarray(img.convert('RGB'))
 
             by, bx = rgb.shape[0] // 8, rgb.shape[1] // 8
             n_slots = by * bx * len(POSITIONS)
             if n_slots < sp.HEADER_BITS:
                 return False, "No hidden data found (image too small)", ""
 
-            bits = _bits_from_coeffs(_read_coeffs(rgb, by, bx)).reshape(-1)
+            def read(n_bits):
+                # Transform only the block rows that hold these bits. Doing
+                # the whole image first cost ~10 GB on a 169 MP image, even
+                # when it held no payload at all.
+                rows = min(by, -(-n_bits // (bx * len(POSITIONS))))
+                return _bits_from_coeffs(_read_coeffs(rgb[:rows * 8], rows, bx)).reshape(-1)
+
+            bits = read(sp.HEADER_BITS)
             try:
                 flag, length, checksum = sp.parse_header(
                     np.packbits(bits[:sp.HEADER_BITS]).tobytes(), MAGIC_NUMBER)
@@ -226,12 +233,13 @@ class DctStegEmbedder:
             total_bits = (sp.HEADER_BYTES + length) * 8
             if total_bits > n_slots:
                 return False, "No hidden data found (invalid length in header)", ""
+            bits = read(total_bits)
             body = np.packbits(bits[:total_bits]).tobytes()[sp.HEADER_BYTES:]
             try:
                 text = sp.decode_body(flag, body, checksum, password)
             except sp.PayloadError as e:
                 return False, str(e), ""
-            return True, f"Successfully extracted {length} bytes", text
+            return True, sp.success_message(flag, length), text
 
         except Exception as e:
             return False, f"Error extracting data: {str(e)}", ""
