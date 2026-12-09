@@ -246,15 +246,40 @@ def _rate_to_confidence(rate, offset=0.01, scale=0.04):
     return float(min(95.0, 100.0 * (1.0 - np.exp(-excess / scale))))
 
 
-def _chi_square_pov(hist):
-    """Westfeld-Pfitzmann pairs-of-values test; returns P(embedding)."""
+def _chi_square_stat(hist):
+    """Pairs-of-values statistic and the number of usable pairs."""
     even, odd = hist[0::2], hist[1::2]
     expected = (even + odd) / 2.0
     usable = expected >= 5
-    if usable.sum() < 2:
-        return 0.0
+    k = int(usable.sum())
+    if k < 2:
+        return 0.0, k
     chi = np.sum((even[usable] - expected[usable]) ** 2 / expected[usable])
-    return float(stats.chi2.sf(chi, usable.sum() - 1))
+    return float(chi), k
+
+
+def _chi_square_pov(hist):
+    """Westfeld-Pfitzmann pairs-of-values test; returns P(embedding)."""
+    chi, k = _chi_square_stat(hist)
+    if k < 2:
+        return 0.0
+    return float(stats.chi2.sf(chi, k - 1))
+
+
+def _consistent_with_embedding(chi, k):
+    """
+    True when the statistic is what full LSB replacement would produce.
+
+    With random message bits each pair count is Binomial(n, 1/2), so the
+    statistic follows chi2(k)/2: mean k/2, SD sqrt(k/2). A clean prefix
+    gives about k or (usually far) more. The cut sits 3 SD above the
+    embedded mean, about midway between the two for typical k; the classic
+    P > 0.95 cut is only ~2.3 SD out, so ordinary fluctuations broke the
+    run estimate about once in a few hundred images.
+    """
+    if k < 2:
+        return False
+    return chi < k / 2.0 + 3.0 * np.sqrt(k / 2.0)
 
 
 def check_lsb_anomalies(image_path, threshold=0.03, steps=100, sensitivity='medium'):
@@ -265,8 +290,8 @@ def check_lsb_anomalies(image_path, threshold=0.03, steps=100, sensitivity='medi
     converge. The test measures how equal those pairs are, over growing
     prefixes of the image in embedding order (row-major, channels
     interleaved, exactly how 2PAC and most simple tools write). A long run
-    of prefixes with P(embedding) > 0.95 means a sequential payload of
-    about that fraction of the image. ``threshold`` is kept for API
+    of prefixes whose statistic matches full embedding means a sequential
+    payload of about that fraction of the image. ``threshold`` is kept for API
     compatibility.
 
     Returns:
@@ -277,13 +302,15 @@ def check_lsb_anomalies(image_path, threshold=0.03, steps=100, sensitivity='medi
         edges = np.linspace(0, flat.size, steps + 1).astype(int)
         cumulative = np.zeros(256)
         p_values = []
+        hits = np.zeros(steps, dtype=bool)
         for i in range(steps):
             cumulative += np.bincount(flat[edges[i]:edges[i + 1]], minlength=256)
-            p_values.append(_chi_square_pov(cumulative))
+            chi, k = _chi_square_stat(cumulative)
+            p_values.append(float(stats.chi2.sf(chi, k - 1)) if k >= 2 else 0.0)
+            hits[i] = _consistent_with_embedding(chi, k)
 
-        # Longest prefix where >=80% of the checkpoints say "embedded".
-        # Small prefixes give noisy p-values, so isolated dips are allowed.
-        hits = np.asarray(p_values) > 0.95
+        # Longest prefix where >=80% of the checkpoints look embedded.
+        # Small prefixes are noisy, so isolated misses are allowed.
         run = 0
         for i in range(1, steps + 1):
             if hits[i - 1] and hits[:i].mean() >= 0.8:
@@ -293,7 +320,7 @@ def check_lsb_anomalies(image_path, threshold=0.03, steps=100, sensitivity='medi
 
         min_run = CHI_SQUARE_MIN_RUN.get(sensitivity, 0.15)
         confidence = 0.0
-        if full_p > 0.95:
+        if sequential_fraction == 1.0:  # every prefix looks embedded
             confidence = 90.0
         elif sequential_fraction >= min_run:
             confidence = min(95.0, 50.0 + sequential_fraction * 150.0)
@@ -338,16 +365,24 @@ def _rs_estimate(channel):
     a = 2 * (d1 + d0)
     b = dn0 - dn1 - d1 - 3 * d0
     c = d0 - dn0
+    counts = {'R_M': r, 'S_M': s, 'R_-M': rn, 'S_-M': sn}
+    no_real_root = False
     if abs(a) < 1e-12:
         z = -c / b if b else 0.0
     else:
         disc = b * b - 4 * a * c
         if disc < 0:
-            return 0.0, {'R_M': r, 'S_M': s, 'R_-M': rn, 'S_-M': sn}
-        roots = ((-b + np.sqrt(disc)) / (2 * a), (-b - np.sqrt(disc)) / (2 * a))
-        z = min(roots, key=abs)
+            # No real root: happens near full embedding. Take the real
+            # part (the vertex) instead of reporting 0.
+            z = -b / (2 * a)
+            no_real_root = True
+        else:
+            roots = ((-b + np.sqrt(disc)) / (2 * a), (-b - np.sqrt(disc)) / (2 * a))
+            z = min(roots, key=abs)
     rate = float(z / (z - 0.5)) if z != 0.5 else 1.0
-    return rate, {'R_M': r, 'S_M': s, 'R_-M': rn, 'S_-M': sn}
+    if no_real_root:
+        rate = float(np.clip(rate, 0.0, 1.0))
+    return rate, counts
 
 
 def _spa_estimate(channel):
@@ -365,7 +400,8 @@ def _spa_estimate(channel):
         return 0.0
     disc = b * b - 4 * a * c
     if disc < 0:
-        return 0.0
+        # No real root (near full embedding): use the real part.
+        return float(np.clip(-b / a, 0.0, 1.0))
     beta = min((-b + np.sqrt(disc)) / (2 * a), (-b - np.sqrt(disc)) / (2 * a))
     return float(2 * beta)
 

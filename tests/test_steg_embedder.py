@@ -622,3 +622,20 @@ class TestLsbMatching:
         ok, msg, _ = embedder.embed_data(temp_large_png_path, "x", temp_output_path,
                                          bits_per_channel=2, matching=True)
         assert not ok
+
+
+class TestReviewFixes:
+    def test_huge_kdf_parameters_rejected(self):
+        blob = bytearray(stego_payload.encrypt(b'secret', 'pw'))
+        assert stego_payload.decrypt(bytes(blob), 'pw') == b'secret'
+        for index, value in ((1, 10), (2, 20), (3, 16)):  # t_cost, log2(m), lanes
+            crafted = bytearray(blob)
+            crafted[index] = value
+            with pytest.raises(stego_payload.PayloadError, match='key-derivation'):
+                stego_payload.decrypt(bytes(crafted), 'pw')
+
+    def test_tiny_image_gives_clear_error(self, tmp_path):
+        src = tmp_path / 'tiny.png'
+        Image.new('RGB', (5, 5), (100, 100, 100)).save(src)
+        ok, msg, _ = StegEmbedder().embed_data(str(src), '', str(tmp_path / 'out.png'))
+        assert not ok and 'too small' in msg

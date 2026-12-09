@@ -420,3 +420,25 @@ class TestDetectionAccuracy:
         for v in d.values():
             for inner in v['details'].values():
                 assert not isinstance(inner, np.ndarray)
+
+
+class TestReviewFixes:
+    def test_chi_square_bound_matches_embedding_statistics(self):
+        # Under full LSB replacement the statistic is chi2(k)/2. The bound
+        # must accept nearly all such draws (the old P > 0.95 cut rejected
+        # about 1% of them, and sustained dips broke the run estimate).
+        rng = np.random.default_rng(0)
+        k = 64
+        draws = rng.chisquare(k, 20000) / 2
+        accepted = np.mean([rat_finder._consistent_with_embedding(c, k) for c in draws])
+        assert accepted > 0.995
+        # A clean cover's statistic is of the order of k or far above.
+        assert not rat_finder._consistent_with_embedding(5 * k, k)
+
+    def test_rs_and_spa_near_full_embedding_not_zero(self, camera_like_cover):
+        arr = np.array(Image.open(camera_like_cover).convert('RGB'))
+        rng = np.random.default_rng(3)
+        stego = (arr & 254) | rng.integers(0, 2, arr.shape).astype(np.uint8)
+        rs = np.median([rat_finder._rs_estimate(stego[:, :, c])[0] for c in range(3)])
+        spa = np.median([rat_finder._spa_estimate(stego[:, :, c]) for c in range(3)])
+        assert rs > 0.5 and spa > 0.5

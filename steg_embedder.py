@@ -148,6 +148,9 @@ class StegEmbedder:
                 img.load()
 
             capacity = self.calculate_capacity(img, bits_per_channel)
+            if capacity <= 0:
+                return False, ("Image too small: it cannot even hold the "
+                               f"{sp.HEADER_BYTES}-byte header"), {}
             needed = sp.encoded_size(data, password)
             if needed > capacity:
                 extra = f" (includes {sp.AEAD_OVERHEAD}-byte encryption envelope)" if password else ""

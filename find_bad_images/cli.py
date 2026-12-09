@@ -126,7 +126,7 @@ def _build_parser():
     validation_group.add_argument('--check-visual', action='store_true',
                                   help='Analyze image content to detect visible corruption like gray/black areas')
     validation_group.add_argument('--visual-strictness', type=str, choices=['low', 'medium', 'high'], default='medium',
-                                  help='Set strictness level for visual corruption detection: low (most permissive), medium (balanced), high (only clear corruption)')
+                                  help='Visual corruption heuristic: low (flags only large uniform areas), medium (balanced), high (most aggressive, more false positives). Visually flagged files are never deleted; use --move-to to quarantine them')
 
     security_group = parser.add_argument_group('Security options')
     security_group.add_argument('--security-checks', action='store_true',

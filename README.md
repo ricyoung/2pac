@@ -145,9 +145,9 @@ python ratfinder.py scan ./photos --thorough --repair --dry-run   # show what wo
 python ratfinder.py scan ./photos --move-to ./quarantine
 ```
 
-**Supported formats:** JPEG, PNG, GIF (repairable). TIFF, BMP, WebP, HEIC, ICO (detectable).
+**Supported formats:** JPEG, PNG, GIF (repairable). TIFF, BMP, WebP, ICO (detectable). HEIC is checked only when `pillow-heif` is installed; otherwise HEIC files are *skipped*, never deleted.
 
-**Safety:** repair writes to a temp file and atomically replaces the original, keeping EXIF/ICC data and every GIF frame. Images too large to check safely are reported as *skipped* and are never moved, repaired or deleted. `--move-to` never overwrites an existing file.
+**Safety:** repair writes to a temp file and atomically replaces the original, keeping EXIF/ICC data and every GIF frame. Files that could not be checked (too large, no decoder for the format, unreadable because of permissions or an I/O error) are reported as *skipped* and are never moved, repaired or deleted. Files flagged only by the `--check-visual` heuristic decode fine and may be false positives, so they are never deleted; `--move-to` quarantines them. `--resume` re-checks earlier finds with the current settings before acting on them. `--move-to` never overwrites an existing file.
 
 ---
 

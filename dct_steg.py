@@ -118,6 +118,9 @@ class DctStegEmbedder:
                 return False, "Image too small (minimum 8x8 pixels)", {}
 
             capacity = self.calculate_capacity(img)
+            if capacity <= 0:
+                return False, ("Image too small: it cannot even hold the "
+                               f"{sp.HEADER_BYTES}-byte header"), {}
             needed = sp.encoded_size(data, password)
             if needed > capacity:
                 return False, (

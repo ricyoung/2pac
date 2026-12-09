@@ -216,6 +216,36 @@ class TestDetection:
         assert is_valid_image(str(p), thorough=False, check_visual=True) is False
 
 
+class TestVisualSuspect:
+    @staticmethod
+    def _gray_band(path):
+        arr = np.asarray(_noise((128, 128))).copy()
+        arr[64:, :] = 128
+        Image.fromarray(arr).save(path)
+        return str(path)
+
+    def test_visual_only_flag_is_suspect(self, tmp_path):
+        p = self._gray_band(tmp_path / 'gray.png')
+        assert validate_image(p, thorough=False, check_visual=True)[0] == 'suspect'
+
+    def test_visually_suspect_never_deleted(self, tmp_path, progress_dir):
+        d = tmp_path / 'imgs'
+        d.mkdir()
+        p = self._gray_band(d / 'gray.png')
+        bad, _, _ = process_images(d, ['PNG'], dry_run=False, check_visual=True,
+                                   max_workers=1, progress_dir=progress_dir)
+        assert len(bad) == 1 and os.path.exists(p)
+
+    def test_visually_suspect_can_be_quarantined(self, tmp_path, progress_dir):
+        d = tmp_path / 'imgs'
+        d.mkdir()
+        p = self._gray_band(d / 'gray.png')
+        dest = tmp_path / 'quarantine'
+        process_images(d, ['PNG'], dry_run=False, check_visual=True, move_to=str(dest),
+                       max_workers=1, progress_dir=progress_dir)
+        assert not os.path.exists(p) and (dest / 'gray.png').exists()
+
+
 # --------------------------------------------------------------------------- limits / skipped
 
 class TestSkipped:
@@ -241,6 +271,43 @@ class TestSkipped:
         bad, _, _ = process_images(d, ['PNG'], dry_run=False, max_workers=1,
                                    progress_dir=progress_dir, max_pixels=100)
         assert bad == [] and os.path.exists(p)
+
+    @pytest.mark.skipif('.heic' in Image.registered_extensions(), reason='HEIC decoder installed')
+    def test_format_without_decoder_is_skipped_not_deleted(self, tmp_path, progress_dir):
+        d = tmp_path / 'imgs'
+        d.mkdir()
+        p = d / 'photo.heic'
+        p.write_bytes(b'\x00\x00\x00\x18ftypheic' + b'\x00' * 64)
+        assert validate_image(str(p))[0] == 'skipped'
+        bad, _, _ = process_images(d, ['HEIC'], dry_run=False, max_workers=1,
+                                   progress_dir=progress_dir)
+        assert bad == [] and p.exists()
+
+    @pytest.mark.parametrize('exc', [PermissionError(13, 'Permission denied'),
+                                     OSError(5, 'Input/output error'), MemoryError()])
+    def test_read_errors_are_skipped_not_corrupt(self, tmp_path, monkeypatch, exc):
+        p = make_good_png(tmp_path / 'x.png')
+
+        def boom(*a, **kw):
+            raise exc
+        monkeypatch.setattr(fbi.validation.Image, 'open', boom)
+        assert validate_image(p, thorough=False)[0] == 'skipped'
+
+    def test_decoder_errors_are_still_corrupt(self, tmp_path):
+        p = tmp_path / 'junk.png'
+        p.write_bytes(b'not an image at all')
+        assert validate_image(str(p), thorough=False)[0] == 'corrupt'
+
+    def test_identify_resource_limit_is_not_corruption(self, tmp_path, monkeypatch):
+        p = make_good_jpeg(tmp_path / 'wide.jpg')
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == 'identify':
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=(
+                    'identify: width or height exceeds limit `wide.jpg\' @ error/cache.c/OpenPixelCache'))
+            raise FileNotFoundError
+        monkeypatch.setattr(fbi.validation.subprocess, 'run', fake_run)
+        assert fbi.try_external_tools(p)[0] is True
 
     def test_decompression_bomb_validate_status(self, tmp_path, monkeypatch):
         p = make_good_png(tmp_path / 'x.png')
@@ -284,6 +351,34 @@ class TestMoveResume:
         assert not os.path.exists(new_bad)
         assert os.path.exists(good)
         assert len(bad) == 2
+
+    def test_resume_rechecks_stale_verdicts(self, tmp_path, progress_dir):
+        # A preview flagged a file that has since been replaced by a good
+        # copy (or was flagged under other settings). Resuming with --delete
+        # must re-check it, not delete it on the old verdict.
+        d = tmp_path / 'imgs'
+        d.mkdir()
+        photo = make_good_png(d / 'photo.png')
+        real = os.path.realpath(d)
+        sid = fbi.get_session_id(real, ['PNG'], True)
+        photo_real = os.path.join(real, 'photo.png')
+        fbi.save_progress(sid, real, ['PNG'], True, [photo_real], [photo_real], [], progress_dir)
+
+        bad, _, _ = process_images(d, ['PNG'], dry_run=False, resume_session=sid,
+                                   max_workers=1, progress_dir=progress_dir)
+        assert bad == [] and os.path.exists(photo)
+
+    def test_resume_ignores_paths_outside_scan_dir(self, tmp_path, progress_dir):
+        d = tmp_path / 'imgs'
+        d.mkdir()
+        outside = make_trunc_jpeg(tmp_path / 'elsewhere.jpg')
+        real = os.path.realpath(d)
+        sid = fbi.get_session_id(real, ['JPEG'], True)
+        fbi.save_progress(sid, real, ['JPEG'], True, [outside], [outside], [], progress_dir)
+
+        process_images(d, ['JPEG'], dry_run=False, resume_session=sid,
+                       max_workers=1, progress_dir=progress_dir)
+        assert os.path.exists(outside)
 
     def test_session_id_uses_resolved_path(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

@@ -16,6 +16,24 @@ from find_bad_images.security import validate_subprocess_path, safe_join_path, u
 
 EOI_MISSING_MSG = "Missing EOI marker at end of file"
 
+# HEIC/HEIF needs a plugin; use it when installed so those files are checked
+# instead of skipped.
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
+
+# ImageMagick failures that come from its own resource policy, not from the
+# file. These must never mark an image corrupt.
+_IDENTIFY_RESOURCE_ERRORS = ('resource', 'policy', 'limit', 'exceeds', 'memory allocation failed')
+
+
+def has_decoder(file_path):
+    """True if Pillow can open files with this extension."""
+    ext = os.path.splitext(file_path)[1].lower()
+    return ext in Image.registered_extensions()
+
 
 @contextmanager
 def _truncated_images(allowed):
@@ -254,7 +272,11 @@ def try_external_tools(file_path):
                                 capture_output=True, text=True, timeout=5)
         checked = True
         if result.returncode != 0:
-            return False, "ImageMagick identify failed to read the image"
+            stderr = (result.stderr or '').lower()
+            if any(word in stderr for word in _IDENTIFY_RESOURCE_ERRORS):
+                logging.debug(f"identify hit a resource limit on {abs_path}: {result.stderr.strip()}")
+            else:
+                return False, "ImageMagick identify failed to read the image"
     except (subprocess.SubprocessError, FileNotFoundError):
         pass
 
@@ -361,10 +383,18 @@ def validate_image(file_path, thorough=True, sensitivity='medium', ignore_eof=Fa
     Validate an image and classify it.
 
     Returns:
-        (status, message) where status is 'valid', 'corrupt', or 'skipped'
-        ('skipped' = over the decompression-bomb pixel limit; not known to be
-        corrupt, so never delete it).
+        (status, message) where status is one of:
+          'valid'    - passed every check that was run
+          'corrupt'  - the file does not decode or its structure is broken
+          'suspect'  - decodes fine but the --check-visual heuristic flagged
+                       it; this can be a false positive, so it is never deleted
+          'skipped'  - not checked (over the pixel limit, no decoder for the
+                       format, or the file could not be read); never act on it
     """
+    if not has_decoder(file_path):
+        ext = os.path.splitext(file_path)[1].lower() or 'this file type'
+        hint = " (pip install pillow-heif)" if ext in ('.heic', '.heif') else ""
+        return 'skipped', f"No decoder installed for {ext}{hint}; not checked"
     try:
         # ignore_eof: "truncated but viewable" files are accepted, so allow
         # Pillow's truncated loading for this check only.
@@ -375,6 +405,15 @@ def validate_image(file_path, thorough=True, sensitivity='medium', ignore_eof=Fa
                 _decode_all_frames(img)
     except Image.DecompressionBombError as e:
         return 'skipped', f"Exceeds pixel limit: {e}"
+    except MemoryError:
+        return 'skipped', "Ran out of memory while decoding; not checked"
+    except OSError as e:
+        # Decoder errors from Pillow carry no errno; OS-level failures
+        # (permissions, I/O errors, missing file) do, and say nothing about
+        # the file's content.
+        if e.errno is not None:
+            return 'skipped', f"Could not read file: {e}"
+        return 'corrupt', f"Decode failed: {e}"
     except Exception as e:
         return 'corrupt', f"Decode failed: {e}"
 
@@ -387,7 +426,7 @@ def validate_image(file_path, thorough=True, sensitivity='medium', ignore_eof=Fa
             strict_mode=(visual_strictness == 'high'),
         )
         if is_visually_corrupt:
-            return 'corrupt', msg
+            return 'suspect', msg
 
     if not thorough or sensitivity == 'low':
         return 'valid', "Passed basic validation"

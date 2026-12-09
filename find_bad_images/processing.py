@@ -43,8 +43,10 @@ def process_file(args):
 
     Returns (file_path, is_valid, size, status, message, dimensions) where
     status is one of: not_repaired, repaired, recovered_partial,
-    repair_failed, would_repair, skipped. For 'skipped', is_valid is None and
-    the file must not be deleted/moved/repaired.
+    repair_failed, would_repair, skipped, suspect. For 'skipped', is_valid is
+    None and the file must not be deleted/moved/repaired. 'suspect' files
+    decode fine but failed the visual heuristic: they may be moved, never
+    deleted or repaired.
     """
     (file_path, repair_mode, repair_dir, thorough_check, sensitivity, ignore_eof,
      check_visual, visual_strictness, enable_security_checks) = args[:9]
@@ -77,6 +79,9 @@ def process_file(args):
             return file_path, None, 0, "skipped", msg, None
         if status == 'valid':
             return file_path, True, 0, "not_repaired", None, None
+        if status == 'suspect':
+            size = os.path.getsize(file_path) if os.path.lexists(file_path) else 0
+            return file_path, False, size, "suspect", msg, None
 
         if repair_mode:
             repair_status, repair_msg, width, height = repair_image(
@@ -320,11 +325,16 @@ def process_images(directory, formats, dry_run=True, repair=False,
                 and os.path.realpath(progress['directory']) == str(directory)
                 and sorted(f.upper() for f in progress['formats']) == sorted(formats)
                 and progress.get('recursive', True) == recursive):
-            processed_files = progress['processed_files']
-            bad_files = progress['bad_files']
-            repaired_files = progress['repaired_files']
             actioned_files = progress['actioned_files']
-            logging.info(f"Resuming session: {len(processed_files)} files already processed")
+            repaired_files = progress['repaired_files']
+            # Earlier verdicts may come from other settings (or a dry run)
+            # and the files may have changed since, so never act on them:
+            # re-check every bad file that was not already handled.
+            handled = set(actioned_files)
+            recheck = {f for f in progress['bad_files'] if f not in handled}
+            processed_files = [f for f in progress['processed_files'] if f not in recheck]
+            logging.info(f"Resuming session: {len(processed_files)} files already processed"
+                         + (f", re-checking {len(recheck)} previously flagged" if recheck else ""))
         elif progress:
             logging.warning("Session parameters don't match current parameters. Starting fresh scan.")
         else:
@@ -345,6 +355,7 @@ def process_images(directory, formats, dry_run=True, repair=False,
         logging.info(f"Skipping {len(image_files) - len(remaining_files)} already processed files")
         image_files = remaining_files
 
+    suspect_files = set()
     results = []
     if not image_files:
         logging.info("All files have already been processed in the previous session!")
@@ -396,6 +407,9 @@ def process_images(directory, formats, dry_run=True, repair=False,
                         _, is_valid, _, status, _, _ = result
                         if status in REPAIRED_STATUSES:
                             repaired_files.append(file_path)
+                        elif status == "suspect":
+                            suspect_files.add(file_path)
+                            bad_files.append(file_path)
                         elif status != "skipped" and not is_valid:
                             bad_files.append(file_path)
                         pbar.update(1)
@@ -418,13 +432,15 @@ def process_images(directory, formats, dry_run=True, repair=False,
         elif status == "skipped":
             skipped_count += 1
             logging.warning(f"Skipped (not deleted): {file_path} - {msg}")
+        elif status == "suspect":
+            logging.warning(f"Visually suspect: {file_path} - {msg}")
         elif status == "repair_failed":
             logging.warning(f"Repair failed: {file_path} ({humanize.naturalsize(size)}) - {msg}")
         elif status == "would_repair":
             logging.info(f"Would attempt repair: {file_path}")
 
-    # Act on every bad file not yet handled -- including ones found by a
-    # previous (interrupted) run of a resumed session.
+    # Act on every bad file found in this run (a resumed session re-checks
+    # earlier finds above, so stale verdicts are never acted on).
     bad_files = _deduplicate(bad_files)
     already_actioned = set(actioned_files)
     total_size_saved = 0
@@ -436,6 +452,11 @@ def process_images(directory, formats, dry_run=True, repair=False,
             continue
         if not os.path.lexists(file_path):
             logging.debug(f"Bad file no longer present: {file_path}")
+            continue
+        if file_path in suspect_files and not move_to:
+            verb = "Would keep" if dry_run else "Not deleted"
+            logging.warning(f"{verb} (visual heuristic only, may be a false positive; "
+                            f"use --move-to to quarantine): {file_path}")
             continue
         size = sizes.get(file_path)
         if size is None:
@@ -465,7 +486,7 @@ def process_images(directory, formats, dry_run=True, repair=False,
                 logging.error(f"Failed to delete {file_path}: {e}")
 
     if skipped_count:
-        logging.warning(f"{skipped_count} file(s) skipped due to size/pixel limits; they were not modified")
+        logging.warning(f"{skipped_count} file(s) skipped (not checked); they were not modified")
 
     _save()
 

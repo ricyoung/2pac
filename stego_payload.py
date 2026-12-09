@@ -45,6 +45,10 @@ AEAD_OVERHEAD = _AEAD_PREFIX + _TAG_LEN  # 48 bytes
 _T_COST = 3
 _M_COST_LOG2 = 16  # 2**16 KiB = 64 MiB
 _LANES = 4
+# Upper bounds accepted when decrypting (see decrypt()).
+_MAX_T_COST = 4
+_MAX_M_COST_LOG2 = 17  # 128 MiB
+_MAX_LANES = 8
 _AAD = b'2PAC-AEAD-v1'
 
 _SCATTER_SALT = b'2PAC-scatter-v2!'  # fixed: extraction must rebuild the order
@@ -94,8 +98,11 @@ def decrypt(blob: bytes, password: str) -> bytes:
     version, t_cost, m_log2, lanes = blob[0], blob[1], blob[2], blob[3]
     if version != _AEAD_VERSION:
         raise PayloadError(f"Unsupported encryption version {version}")
-    # Refuse absurd parameters from a crafted image (memory/CPU exhaustion).
-    if not (1 <= t_cost <= 10 and 10 <= m_log2 <= 20 and 1 <= lanes <= 16):
+    # A crafted image could ask for huge Argon2 costs (memory/CPU exhaustion,
+    # e.g. in the public web app). Accept only a small margin above what
+    # encrypt() writes.
+    if not (1 <= t_cost <= _MAX_T_COST and 10 <= m_log2 <= _MAX_M_COST_LOG2
+            and 1 <= lanes <= _MAX_LANES):
         raise PayloadError("Invalid key-derivation parameters in payload")
     salt = blob[4:4 + _SALT_LEN]
     nonce = blob[4 + _SALT_LEN:_AEAD_PREFIX]
