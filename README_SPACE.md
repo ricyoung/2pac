@@ -22,18 +22,21 @@ You want to put data in - use **2PAC**. You want to find out if it's bad - use *
 ### 2PAC (Put Data In)
 
 - Hide text using **LSB steganography** - stable, high capacity, visually imperceptible
-- **Pixel scattering** - password-seeded permutation scatters bits non-sequentially (harder to detect)
+- **LSB matching** - ±1 embedding that the classic statistical detectors can't see
+- **DCT mode** - frequency-domain embedding that survives JPEG re-compression (quality ~95)
+- **Pixel scattering** - password-seeded pixel order
 - **Reversible data hiding (RDH)** - histogram shifting; original image perfectly restored after extraction
-- **Password-protect** your hidden data
+- **Password-protect** your hidden data (AES-256-GCM + Argon2id)
 - **Extract** messages from images created by 2PAC
 - **Bit-layer visualization** - see all 8 bit planes per channel and understand where data hides
 - Load generated demo images directly in the UI
-- 1–4 bits per channel: 1 is undetectable, 4 gives more capacity
+- 1–4 bits per channel: 1 is invisible, 4 gives more capacity
 
 ### RAT Finder (Find Problems)
 
-- **Detect steganography** - 9 forensic techniques analyze images for hidden data
-  - Includes RS Analysis (Fridrich 2001) and Sample Pair Analysis
+- **Detect steganography** - Weighted Stego payload estimation, the chi-square attack, RS and Sample Pair Analysis, plus appended-data and metadata checks
+  - Estimates how much of the image's capacity carries hidden data
+  - Files are analysed byte-for-byte, so appended data and JPEG structure are seen
 - **Check image integrity** - validate JPEG, PNG, GIF, TIFF, BMP, WebP files
 - **Batch validate** - upload multiple files and get a status table
 - Find corrupt, truncated, and visually damaged images
@@ -53,7 +56,7 @@ python ratfinder.py scan ./photos --thorough --repair
 
 ## Notes
 
-- Keep stego output as **PNG**. JPEG recompression destroys hidden data.
+- Keep LSB/RDH stego output as **PNG**. JPEG recompression destroys that data; DCT mode survives quality ~95.
 - RAT Finder confidence is not proof of a secret message - it means forensic anomalies exist.
 - Processing happens in the active session; temporary files are deleted after use.
 

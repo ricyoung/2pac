@@ -289,7 +289,7 @@ class TestRSAnalysis:
         assert isinstance(is_suspicious, (bool, np.bool_))
         assert isinstance(confidence, (int, float, np.integer, np.floating))
         assert confidence >= 0
-        assert 'mean_asymmetry' in details
+        assert 'estimated_rate' in details
         assert 'channels' in details
 
     def test_lsb_embedded_rs(self, stego_image_path):
@@ -298,7 +298,7 @@ class TestRSAnalysis:
         )
         assert isinstance(is_suspicious, (bool, np.bool_))
         assert confidence >= 0
-        assert 'mean_asymmetry' in details
+        assert 'estimated_rate' in details
 
     def test_rs_in_analyze_image(self, stego_image_path):
         _, _, details = rat_finder.analyze_image(stego_image_path)
@@ -306,11 +306,12 @@ class TestRSAnalysis:
         assert 'suspicious' in details['rs_analysis']
         assert 'confidence' in details['rs_analysis']
 
-    def test_rs_stego_higher_than_clean(self, stego_image_path, clean_image_path):
-        _, stego_conf, _ = rat_finder.check_rs_analysis(stego_image_path)
-        _, clean_conf, _ = rat_finder.check_rs_analysis(clean_image_path)
-        # LSB embedding should increase RS asymmetry
-        assert stego_conf >= clean_conf
+    def test_rs_stego_higher_than_clean(self, camera_like_cover, tmp_path):
+        # Realistic cover: uniform-noise images have random LSBs already
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.5)
+        _, _, clean = rat_finder.check_rs_analysis(camera_like_cover)
+        _, _, dirty = rat_finder.check_rs_analysis(stego)
+        assert dirty['estimated_rate'] > clean['estimated_rate'] + 0.3
 
 
 class TestSamplePairAnalysis:
@@ -321,7 +322,7 @@ class TestSamplePairAnalysis:
         assert isinstance(is_suspicious, (bool, np.bool_))
         assert isinstance(confidence, (int, float, np.integer, np.floating))
         assert confidence >= 0
-        assert 'mean_estimated_rate' in details
+        assert 'estimated_rate' in details
         assert 'channels' in details
 
     def test_lsb_embedded_spa(self, stego_image_path):
@@ -330,7 +331,7 @@ class TestSamplePairAnalysis:
         )
         assert isinstance(is_suspicious, (bool, np.bool_))
         assert confidence >= 0
-        assert 'mean_estimated_rate' in details
+        assert 'estimated_rate' in details
 
     def test_spa_in_analyze_image(self, stego_image_path):
         _, _, details = rat_finder.analyze_image(stego_image_path)
@@ -338,8 +339,84 @@ class TestSamplePairAnalysis:
         assert 'suspicious' in details['sample_pair_analysis']
         assert 'confidence' in details['sample_pair_analysis']
 
-    def test_spa_stego_higher_than_clean(self, stego_image_path, clean_image_path):
-        _, stego_conf, _ = rat_finder.check_sample_pair_analysis(stego_image_path)
-        _, clean_conf, _ = rat_finder.check_sample_pair_analysis(clean_image_path)
-        # LSB embedding should increase SPA estimated rate
-        assert stego_conf >= clean_conf
+    def test_spa_stego_higher_than_clean(self, camera_like_cover, tmp_path):
+        # Realistic cover: uniform-noise images have random LSBs already
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.5)
+        _, _, clean = rat_finder.check_sample_pair_analysis(camera_like_cover)
+        _, _, dirty = rat_finder.check_sample_pair_analysis(stego)
+        assert dirty['estimated_rate'] > clean['estimated_rate'] + 0.3
+
+
+# ---------------------------------------------------------------------------
+# Detection accuracy on a realistic cover
+# ---------------------------------------------------------------------------
+# Uniform-noise fixtures above already have random LSBs, so no LSB detector
+# can (or should) tell clean from stego there. These tests use a smooth
+# image with mild Gaussian "sensor" noise, which behaves like a photo.
+
+@pytest.fixture(scope='module')
+def camera_like_cover(tmp_path_factory):
+    rng = np.random.default_rng(42)
+    yy, xx = np.mgrid[0:256, 0:320]
+    base = np.stack([80 + 0.3 * xx, 60 + 0.4 * yy, 120 + 0.1 * (xx + yy)], -1)
+    arr = np.clip(base + rng.normal(0, 3, base.shape), 0, 255).astype(np.uint8)
+    path = str(tmp_path_factory.mktemp('cover') / 'cover.png')
+    Image.fromarray(arr).save(path)
+    return path
+
+
+def _embed_fraction(cover, out, fraction, **kwargs):
+    emb = StegEmbedder()
+    cap = emb.calculate_capacity(Image.open(cover))
+    # Encrypted payload = random bits, like real hidden data
+    text = 'a' * (int(cap * fraction) - 48)
+    ok, msg, _ = emb.embed_data(cover, text, out, password='bench', **kwargs)
+    assert ok, msg
+    return out
+
+
+class TestDetectionAccuracy:
+    def test_clean_cover_not_flagged(self, camera_like_cover):
+        for sens in ('low', 'medium', 'high'):
+            suspicious, conf, details = rat_finder.analyze_image(camera_like_cover, sens)
+            assert not suspicious, (sens, conf)
+        assert abs(details['weighted_stego_analysis']['details']['estimated_rate']) < 0.03
+
+    def test_ws_estimates_payload_rate(self, camera_like_cover, tmp_path):
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.5)
+        _, _, d = rat_finder.check_weighted_stego(stego)
+        assert 0.35 < d['estimated_rate'] < 0.65
+
+    @pytest.mark.parametrize('scatter', [False, True])
+    def test_quarter_payload_flagged(self, camera_like_cover, tmp_path, scatter):
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.25, scatter=scatter)
+        suspicious, conf, _ = rat_finder.analyze_image(stego, 'medium')
+        assert suspicious
+        assert conf >= 70
+
+    def test_sequential_payload_seen_by_chi_square(self, camera_like_cover, tmp_path):
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.6)
+        suspicious, _, d = rat_finder.check_lsb_anomalies(stego)
+        assert suspicious
+        assert d['sequential_payload_fraction'] >= 0.3
+
+    def test_high_sensitivity_flags_more(self, camera_like_cover, tmp_path):
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.08)
+        assert rat_finder.analyze_image(stego, 'high')[0]
+        assert not rat_finder.analyze_image(stego, 'low')[0]
+
+    def test_lsb_matching_evades_structural_detectors(self, camera_like_cover, tmp_path):
+        """Educational: ±1 embedding defeats RS/SPA/WS/chi-square."""
+        stego = _embed_fraction(camera_like_cover, str(tmp_path / 's.png'), 0.5, matching=True)
+        suspicious, _, d = rat_finder.analyze_image(stego, 'medium')
+        assert not suspicious
+        assert d['weighted_stego_analysis']['details']['estimated_rate'] < rat_finder.RATE_THRESHOLDS['high']
+
+    def test_details_have_no_arrays(self, tmp_path):
+        """ELA diff images must not leak into the details (UI prints them)."""
+        path = str(tmp_path / 'x.jpg')
+        Image.fromarray(np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)).save(path, quality=90)
+        _, _, d = rat_finder.analyze_image(path)
+        for v in d.values():
+            for inner in v['details'].values():
+                assert not isinstance(inner, np.ndarray)

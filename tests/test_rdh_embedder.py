@@ -159,11 +159,25 @@ class TestEmbedExtract:
         message = "Secret"
         embedder.embed_data(temp_png_path, message, temp_output_path, password="correct")
 
-        success, _, extracted = embedder.extract_data(temp_output_path, password="wrong")
-        # XOR with wrong key → garbage text, but checksum is on encrypted bytes
-        # so extraction still "succeeds" with wrong content
-        assert success
-        assert extracted != message
+        success, msg, extracted = embedder.extract_data(temp_output_path, password="wrong")
+        # AES-GCM authentication rejects a wrong password
+        assert not success
+        assert "password" in msg.lower()
+        assert extracted == ""
+
+    def test_restore_does_not_need_password(self, embedder, temp_png_path, temp_output_path):
+        message = "Secret"
+        embedder.embed_data(temp_png_path, message, temp_output_path, password="correct")
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+            restore = f.name
+        try:
+            success, _, _ = embedder.extract_data(temp_output_path, restore_path=restore)
+            assert not success  # encrypted, no password
+            original = np.array(Image.open(temp_png_path).convert('RGB'))
+            restored = np.array(Image.open(restore).convert('RGB'))
+            assert np.array_equal(original, restored)
+        finally:
+            os.unlink(restore)
 
     def test_missing_password_for_encrypted(self, embedder, temp_png_path, temp_output_path):
         embedder.embed_data(temp_png_path, "Secret", temp_output_path, password="key")
@@ -335,7 +349,7 @@ class TestEncryption:
 
     def test_empty_data(self, embedder):
         encrypted = embedder._encrypt_data("", "key")
-        assert encrypted == b""
+        assert len(encrypted) == 48  # AES-GCM envelope only
         assert embedder._decrypt_data(encrypted, "key") == ""
 
 

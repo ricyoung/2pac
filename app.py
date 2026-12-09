@@ -17,12 +17,17 @@ from PIL import Image, ImageDraw
 from dct_steg import DctStegEmbedder
 import find_bad_images
 import rat_finder
+from rdh_embedder import RdhEmbedder
 from steg_embedder import StegEmbedder
+import stego_payload
 from utils import slider_to_sensitivity
 
 
 lsb = StegEmbedder()
 dct = DctStegEmbedder()
+rdh = RdhEmbedder()
+
+SAMPLE_DIR = os.path.join(tempfile.gettempdir(), '2pac_samples')
 
 
 def _save_numpy_image(image, suffix='.png'):
@@ -132,12 +137,65 @@ def sample_lsb_stego_image():
         input_path = _save_numpy_image(image)
         with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
             output_path = tmp.name
-        ok, _, _ = lsb.embed_data(input_path, "sample secret from 2PAC", output_path, bits_per_channel=1)
+        # Fill ~30% of capacity: big enough for RAT Finder to measure, still readable.
+        line = "Meet me at the library, 3rd floor, 10pm. Bring the flash drive. "
+        capacity = lsb.calculate_capacity(Image.open(input_path))
+        secret = (line * (capacity // len(line) + 1))[:int(capacity * 0.3)]
+        ok, _, _ = lsb.embed_data(input_path, secret, output_path, bits_per_channel=1)
         if not ok:
             return image
         return np.array(Image.open(output_path).convert('RGB'))
     finally:
         _cleanup(input_path, output_path)
+
+
+def _sample_file(name, image):
+    """Write a sample to a stable temp path (re-used, so nothing piles up)."""
+    os.makedirs(SAMPLE_DIR, exist_ok=True)
+    path = os.path.join(SAMPLE_DIR, name)
+    Image.fromarray(image).save(path, 'PNG')
+    return path
+
+
+def sample_clean_file():
+    return _sample_file('clean_sample.png', sample_clean_image())
+
+
+def sample_damaged_file():
+    return _sample_file('damaged_sample.png', sample_damaged_image())
+
+
+def sample_lsb_stego_file():
+    return _sample_file('lsb_stego_sample.png', sample_lsb_stego_image())
+
+
+def sample_truncated_jpeg_file():
+    """A JPEG cut off mid-download: the classic corrupt file."""
+    os.makedirs(SAMPLE_DIR, exist_ok=True)
+    path = os.path.join(SAMPLE_DIR, 'truncated_sample.jpg')
+    Image.fromarray(sample_clean_image()).save(path, 'JPEG', quality=90)
+    with open(path, 'rb') as f:
+        data = f.read()
+    with open(path, 'wb') as f:
+        f.write(data[:len(data) * 2 // 3])
+    return path
+
+
+def sample_appended_data_file():
+    """A PNG with a ZIP-style payload glued on after IEND."""
+    path = _sample_file('appended_sample.png', sample_clean_image())
+    with open(path, 'ab') as f:
+        f.write(b'PK\x03\x04' + os.urandom(2048))
+    return path
+
+
+def _preview(path):
+    try:
+        with Image.open(path) as img:
+            img.load()
+            return np.array(img.convert('RGB'))
+    except Exception:
+        return None
 
 
 def start_here_demo(secret_text):
@@ -223,7 +281,7 @@ def visualize_bit_layers(image, channel):
     return grid, info
 
 
-def hide_lsb(image, secret_text, password, bits_per_channel):
+def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matching=False):
     if image is None:
         return None, None, "Upload an image first."
     if not secret_text or not secret_text.strip():
@@ -237,7 +295,7 @@ def hide_lsb(image, secret_text, password, bits_per_channel):
 
         img = Image.open(input_path)
         capacity = lsb.calculate_capacity(img, bits_per_channel)
-        data_size = len(secret_text.encode('utf-8'))
+        data_size = stego_payload.encoded_size(secret_text, password or None)
 
         if data_size > capacity:
             return None, None, (
@@ -247,17 +305,21 @@ def hide_lsb(image, secret_text, password, bits_per_channel):
             )
 
         pwd = password if password else None
+        if matching:
+            bits_per_channel = 1
         ok, msg, stats = lsb.embed_data(input_path, secret_text, output_path,
-                                        password=pwd, bits_per_channel=bits_per_channel)
+                                        password=pwd, bits_per_channel=bits_per_channel,
+                                        scatter=scatter, matching=matching)
         if not ok:
             return None, None, f"{_badge('ERROR', 'red')}\n\n{msg}"
 
         result_img = Image.open(output_path).convert('RGB')
         result = (
-            f"{_badge('LSB EMBEDDED', 'green')}\n\n"
+            f"{_badge('LSB MATCHING' if matching else 'LSB EMBEDDED', 'green')}\n\n"
             f"- **Payload:** {stats['data_size']:,} bytes\n"
-            f"- **Encryption:** {'Yes' if stats['encrypted'] else 'No'}\n"
+            f"- **Encryption:** {stats['encryption']}\n"
             f"- **Bits/channel:** {stats['bits_per_channel']}\n"
+            f"- **Scattered:** {'Yes - remember to tick Scatter when extracting' if scatter else 'No'}\n"
             f"- **Capacity used:** {stats['utilization']}\n\n"
             "Download the output image and keep it as PNG."
         )
@@ -287,12 +349,13 @@ def hide_dct(image, secret_text, password):
 
         result_img = Image.open(output_path).convert('RGB')
         result = (
-            f"{_badge('DCT EXPERIMENTAL', 'purple')}\n\n"
-            "DCT embeds in frequency coefficients and is harder for LSB analysis to see, "
-            "but extraction reliability is still under active development. Use LSB for critical data.\n\n"
+            f"{_badge('DCT EMBEDDED', 'purple')}\n\n"
+            "Data sits in mid-frequency DCT coefficients of the luminance, on JPEG's own 8x8 grid. "
+            "It survives a JPEG re-save at quality ~95, which LSB data never does.\n\n"
             f"- **Payload:** {stats['data_size']:,} bytes\n"
-            f"- **Encryption:** {'Yes' if stats['encrypted'] else 'No'}\n"
+            f"- **Encryption:** {'AES-256-GCM' if stats['encrypted'] else 'No'}\n"
             f"- **Blocks used:** {stats['blocks_used']}/{stats['total_blocks']}\n"
+            f"- **Image quality (PSNR):** {stats['psnr_db']} dB\n"
         )
         return image, result_img, result
     except Exception as e:
@@ -301,97 +364,135 @@ def hide_dct(image, secret_text, password):
         _cleanup(input_path, output_path)
 
 
-def extract_data(image, password, bits_per_channel, method):
-    if image is None:
+def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
+    path = _file_path(file_obj)
+    if not path:
         return "Upload an image first."
 
-    image_path = None
     try:
-        image_path = _save_numpy_image(image)
         pwd = password if password else None
-
-        if method == 'LSB':
-            ok, msg, data = lsb.extract_data(image_path, password=pwd,
-                                             bits_per_channel=bits_per_channel)
+        if method == 'DCT':
+            ok, msg, data = dct.extract_data(path, password=pwd)
+        elif method == 'RDH':
+            ok, msg, data = rdh.extract_data(path, password=pwd)
         else:
-            ok, msg, data = dct.extract_data(image_path, password=pwd)
+            ok, msg, data = lsb.extract_data(path, password=pwd,
+                                             bits_per_channel=bits_per_channel,
+                                             scatter=scatter)
 
         if not ok:
             return (
                 f"{_badge('NOT EXTRACTED', 'yellow')}\n\n"
                 f"{msg}\n\n"
-                "Check method, password, bits/channel, and whether the image was re-saved."
+                "Check the method, password, bits/channel and scatter setting, and whether the "
+                "image was re-saved (only DCT survives JPEG)."
             )
 
         return f"{_badge('EXTRACTED', 'green')}\n\n```text\n{data}\n```"
     except Exception as e:
         return f"{_badge('ERROR', 'red')}\n\n{str(e)}"
-    finally:
-        _cleanup(image_path)
 
 
-def detect_stego(image, sensitivity):
-    if image is None:
+SIGNAL_LABELS = {
+    'weighted_stego_analysis': 'Weighted Stego (payload estimate)',
+    'lsb_analysis': 'Chi-square attack',
+    'rs_analysis': 'RS analysis',
+    'sample_pair_analysis': 'Sample pair analysis',
+    'trailing_data_analysis': 'Data after end of file',
+    'metadata_analysis': 'Metadata markers',
+    'file_size_analysis': 'File size',
+    'visual_noise_analysis': 'Channel noise',
+    'histogram_analysis': 'Histogram',
+    'ela_analysis': 'Error level analysis',
+}
+
+
+def _signal_note(key, details):
+    if not isinstance(details, dict):
+        return ''
+    if 'error' in details:
+        return f"skipped ({details['error']})"
+    if 'estimated_rate' in details:
+        return f"estimated rate {details['estimated_rate'] * 100:.1f}%"
+    if key == 'lsb_analysis':
+        return f"sequential run {details.get('sequential_payload_fraction', 0) * 100:.0f}% of image"
+    if key == 'trailing_data_analysis':
+        return f"{details.get('appended_bytes', 0):,} bytes appended"
+    if key == 'metadata_analysis' and details.get('suspicious_markers'):
+        return f"{len(details['suspicious_markers'])} marker(s)"
+    return ''
+
+
+def detect_stego(file_obj, sensitivity):
+    path = _file_path(file_obj)
+    if not path:
         return None, None, "Upload an image to analyze."
 
-    image_path = None
     try:
-        image_path = _save_numpy_image(image)
         sens = slider_to_sensitivity(sensitivity)
-        is_suspicious, confidence, details = rat_finder.analyze_image(image_path, sensitivity=sens)
-        ela_suspicious, ela_conf, ela_details = rat_finder.perform_ela_analysis(image_path)
+        is_suspicious, confidence, details = rat_finder.analyze_image(path, sensitivity=sens)
+        if 'error' in details:
+            return _preview(path), None, f"{_badge('ERROR', 'red')}\n\n{details['error']}"
 
-        badge = _badge('HIGH SUSPICION', 'red') if confidence >= 70 else (
-            _badge('MODERATE SUSPICION', 'yellow') if confidence >= 40 else
-            _badge('LOW SUSPICION', 'green')
-        )
+        if is_suspicious:
+            badge = _badge('HIDDEN DATA LIKELY', 'red')
+        elif confidence >= 40:
+            badge = _badge('INCONCLUSIVE', 'yellow')
+        else:
+            badge = _badge('NO HIDDEN DATA DETECTED', 'green')
 
-        lines = [f"{badge}\n", _gauge(confidence), "", "**Signals:**"]
+        lines = [f"{badge}\n", _gauge(confidence), ""]
+        ws = details.get('weighted_stego_analysis', {}).get('details', {})
+        if ws.get('estimated_rate', 0) >= rat_finder.RATE_THRESHOLDS['high']:
+            lines.append(
+                f"**Estimated LSB payload:** {ws['estimated_rate'] * 100:.1f}% of capacity "
+                f"(~{ws.get('estimated_payload_bytes', 0):,} bytes)\n"
+            )
+        lines += ["| Signal | Score | Verdict | Note |", "|---|---|---|---|"]
         for key, result in details.items():
-            if isinstance(result, dict):
-                susp = result.get('suspicious', False)
-                conf = result.get('confidence', 0)
-                det = result.get('details', '')
-                status = "suspicious" if susp else "clean"
-                lines.append(f"- **{key}:** {conf:.0f}% - {status} - {det}")
-            else:
-                lines.append(f"- **{key}:** {result}")
+            if not isinstance(result, dict):
+                continue
+            verdict = "suspicious" if result.get('suspicious') else "clean"
+            lines.append(
+                f"| {SIGNAL_LABELS.get(key, key)} | {result.get('confidence', 0):.0f}% | {verdict} | "
+                f"{_signal_note(key, result.get('details'))} |"
+            )
         lines.extend([
             "",
-            "**Interpretation:** RAT Finder answers: *Does this image contain hidden data?*",
-            "A high score means forensic anomalies exist; it is not proof of a secret message."
+            f"Sensitivity: **{sens}**. The verdict comes from the payload estimate, the chi-square attack "
+            "and appended-data detection. The other tests only shape the score.",
+            "",
+            "*Limits:* these detectors target LSB **replacement**. LSB **matching** (±1) and "
+            "DCT/JPEG-domain methods need machine-learning steganalysis to catch.",
         ])
 
         ela_img = None
-        if isinstance(ela_details, dict) and 'diff_image' in ela_details:
-            ela_img = ela_details['diff_image']
-        return image, ela_img, '\n'.join(lines)
+        if path.lower().endswith(('.jpg', '.jpeg', '.jfif')):
+            _, _, ela_details = rat_finder.perform_ela_analysis(path)
+            ela_img = ela_details.get('diff_image') if isinstance(ela_details, dict) else None
+        return _preview(path), ela_img, '\n'.join(lines)
     except Exception as e:
         return None, None, f"{_badge('ERROR', 'red')}\n\n{str(e)}"
-    finally:
-        _cleanup(image_path)
 
 
-def validate_image(image, sensitivity, check_visual):
-    if image is None:
+def validate_image(file_obj, sensitivity, check_visual):
+    path = _file_path(file_obj)
+    if not path:
         return "Upload an image to check."
 
-    image_path = None
     try:
-        image_path = _save_numpy_image(image)
         sens = slider_to_sensitivity(sensitivity)
-        valid = find_bad_images.is_valid_image(image_path, thorough=True,
+        valid = find_bad_images.is_valid_image(path, thorough=True,
                                                sensitivity=sens,
                                                check_visual=check_visual)
-        issues = find_bad_images.diagnose_image_issue(image_path)
-
         if valid:
             return (
                 f"{_badge('VALID IMAGE', 'green')}\n\n"
-                "The image passed structure, decode, metadata, and selected visual checks.\n\n"
+                "The file passed structure, decode, metadata and the selected visual checks.\n\n"
                 "**Recommendation:** Safe to use."
             )
 
+        issues = find_bad_images.diagnose_image_issue(path)
         return (
             f"{_badge('ISSUES DETECTED', 'red')}\n\n"
             f"{_format_issues(issues)}\n\n"
@@ -399,8 +500,6 @@ def validate_image(image, sensitivity, check_visual):
         )
     except Exception as e:
         return f"{_badge('ERROR', 'red')}\n\n{str(e)}"
-    finally:
-        _cleanup(image_path)
 
 
 def batch_validate(files, sensitivity, check_visual):
@@ -429,34 +528,27 @@ def batch_validate(files, sensitivity, check_visual):
     return rows, summary
 
 
-def _build_stego_cmd(subcommand, image_path, data, output, password, dct_flag, bits, quality):
+def _build_stego_cmd(subcommand, image_path, data, output, password, dct_flag, bits,
+                     scatter=False, matching=False):
     parts = ["python 2pac.py", subcommand]
+    if image_path:
+        parts.append(f"--image {image_path}")
     if subcommand == "hide":
-        if image_path:
-            parts.append(f"--image {image_path}")
         if data:
             parts.append(f'--data "{data}"')
         if output:
             parts.append(f"--output {output}")
-        if password:
-            parts.append("--password ****")
-        if dct_flag:
-            parts.append("--dct")
-            if quality and quality != 95:
-                parts.append(f"--quality {quality}")
-        else:
-            if bits and bits != 1:
-                parts.append(f"--bits {bits}")
-    elif subcommand == "extract":
-        if image_path:
-            parts.append(f"--image {image_path}")
-        if password:
-            parts.append("--password ****")
-        if dct_flag:
-            parts.append("--dct")
-        else:
-            if bits and bits != 1:
-                parts.append(f"--bits {bits}")
+    if password:
+        parts.append("--password ****")
+    if dct_flag:
+        parts.append("--dct")
+    else:
+        if bits and bits != 1 and not (matching and subcommand == "hide"):
+            parts.append(f"--bits {bits}")
+        if scatter:
+            parts.append("--scatter")
+        if matching and subcommand == "hide":
+            parts.append("--matching")
     return " \\\n  ".join(parts) if len(parts) > 3 else " ".join(parts)
 
 
@@ -562,26 +654,30 @@ Modified:   G = 88   →  01011000
 
 One photo ≈ one novel. A 4K phone photo ≈ twelve novels.
 
-Add a password and the message is encrypted before hiding. **2PAC** also offers *pixel scattering* (bits spread across the image in a password-driven order, harder to detect) and *reversible data hiding* (the original image is restored perfectly after extraction) — both via the CLI.
+Add a password and the message is encrypted with **AES-256-GCM** (key stretched with Argon2id) before hiding, so a wrong password is detected rather than producing garbage. **2PAC** also offers:
+
+- **LSB matching:** nudges pixels ±1 instead of overwriting bits, which defeats the statistical tests in RAT Finder.
+- **DCT mode:** hides data in JPEG-style frequency coefficients, so it survives a JPEG re-save.
+- **Pixel scattering:** password-driven bit order.
+- **Reversible data hiding:** the original image is restored exactly (CLI).
 """
 
 
 HOW_DETECTION_WORKS = """
-RAT Finder runs **nine forensic tests** and combines them into one confidence score. Each looks for a different tell-tale sign of hidden data:
+RAT Finder runs **ten forensic tests**. Three can decide the verdict; the rest add context.
 
-| Test | What it looks for |
-|---|---|
-| **LSB Chi-Squared** | Natural images have *structured* last bits. Hidden data makes them uniformly random. |
-| **RS Analysis** | Flipping last bits changes image "smoothness" differently in clean vs. stego images. |
-| **Sample Pair Analysis** | Adjacent pixels with near-identical values get disrupted by embedding. |
-| **Histogram Analysis** | Systematic bit-flipping leaves a "comb pattern" in the color histogram. |
-| **Error Level Analysis** | Re-saves the image; edited regions show different compression errors. |
-| **Visual Noise** | Hidden data creates a detectable imbalance between color channels. |
-| **Metadata Inspection** | Known stego tools (OutGuess, StegHide, F5) leave signatures in EXIF. |
-| **File Size Anomalies** | Embedded payloads bloat files beyond expected size. |
-| **Trailing Data** | Data appended after the file's official end marker. |
+| Test | What it looks for | Role |
+|---|---|---|
+| **Weighted Stego (WS)** | Predicts each pixel from its neighbours and estimates *what fraction carries hidden bits* (Fridrich & Goljan 2004; Ker & Böhme 2008) | Verdict + payload estimate |
+| **Chi-square attack** | LSB replacement makes value pairs (2k, 2k+1) equally common; finds payloads written front-to-back (Westfeld & Pfitzmann 1999) | Verdict |
+| **Trailing data** | Bytes appended after the file's official end marker | Verdict |
+| **RS analysis** | Regular/Singular pixel groups under two kinds of bit flips (Fridrich et al. 2001) | Corroboration |
+| **Sample Pair Analysis** | Adjacent-pixel pair statistics (Dumitrescu, Wu & Wang 2003) | Corroboration |
+| **Histogram, channel noise, file size, metadata, ELA** | Older heuristics | Context only |
 
-**Reading the score:** ≥70% = HIGH suspicion, 40–69% = MODERATE, <40% = LOW. A high score means *forensic anomalies exist* — it's a signal to investigate, not proof of a message.
+**Sensitivity:** high flags payloads of ~3% of capacity, medium ~5%, low ~10%.
+
+**Limits:** these are *structural* detectors for LSB **replacement**, the most common technique. They do not see LSB **matching** (±1 changes) or JPEG-domain tools. Catching those reliably takes trained deep-learning steganalysers such as SRNet. A score is a reason to investigate, not proof.
 """
 
 
@@ -692,12 +788,16 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
         with gr.Tab("2PAC"):
             with gr.Tabs():
                 with gr.Tab("Hide"):
-                    method = gr.Radio(['LSB - stable, high capacity'],
-                                      value='LSB - stable, high capacity', label="Method")
+                    method = gr.Radio(
+                        ['LSB - high capacity',
+                         'LSB matching - evades classic detectors',
+                         'DCT - survives JPEG re-save'],
+                        value='LSB - high capacity', label="Method")
                     gr.Markdown(
-                        "*DCT mode (frequency-domain embedding) is available via the CLI (`--dct` flag) "
-                        "but is currently non-functional — extraction does not reliably roundtrip. "
-                        "Use LSB for all hiding.*"
+                        "*LSB* writes the last bit(s) of each pixel. *LSB matching* nudges pixels ±1 "
+                        "instead, which RAT Finder's statistical tests can't see (1 bit/channel). "
+                        "*DCT* stores far less but survives JPEG re-compression at quality ~95. "
+                        "Passwords use AES-256-GCM."
                     )
                     with gr.Row():
                         with gr.Column(scale=1):
@@ -708,6 +808,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                             hide_text = gr.Textbox(label="Text to hide", lines=5, placeholder="Type your secret message")
                             hide_pass = gr.Textbox(label="Password", type="password", placeholder="optional")
                             hide_bits = gr.Slider(1, 4, value=1, step=1, label="Bits/channel (LSB only)")
+                            hide_scatter = gr.Checkbox(value=False, label="Scatter bits (password-seeded order)")
                             hide_btn = gr.Button("Embed", variant="primary")
                         with gr.Column(scale=1):
                             with gr.Row():
@@ -715,26 +816,33 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                 hide_out_img = gr.Image(label="Stego output (download as PNG)", height=220, format="png", interactive=False)
                             hide_out_text = gr.Markdown()
 
-                    def _hide_router(method_name, image, text, password, bits):
-                        return hide_lsb(image, text, password, bits)
+                    def _hide_router(method_name, image, text, password, bits, scatter):
+                        if method_name.startswith('DCT'):
+                            return hide_dct(image, text, password)
+                        return hide_lsb(image, text, password, bits, scatter=scatter,
+                                        matching=method_name.startswith('LSB matching'))
 
                     hide_btn.click(fn=_hide_router,
-                                   inputs=[method, hide_in, hide_text, hide_pass, hide_bits],
+                                   inputs=[method, hide_in, hide_text, hide_pass, hide_bits, hide_scatter],
                                    outputs=[hide_orig, hide_out_img, hide_out_text])
-                    gr.Markdown("**The two images above should look identical - that's the point.** Keep stego output as PNG. JPEG destroys hidden data.")
+                    gr.Markdown("**The two images above should look identical - that's the point.** Keep LSB output as PNG: JPEG destroys LSB data.")
 
                 with gr.Tab("Extract"):
                     with gr.Row():
                         with gr.Column(scale=1):
-                            ext_in = gr.Image(label="Image with hidden data", type="numpy", height=300, format="png")
-                            gr.Button("Load LSB stego sample").click(fn=sample_lsb_stego_image, outputs=[ext_in])
-                            ext_method = gr.Radio(['LSB'], value='LSB', label="Method")
+                            # gr.File keeps the exact bytes (alpha channel, PNG metadata for RDH)
+                            ext_in = gr.File(label="Image with hidden data", type="filepath",
+                                             file_types=["image"])
+                            gr.Button("Load LSB stego sample").click(fn=sample_lsb_stego_file, outputs=[ext_in])
+                            ext_method = gr.Radio(['LSB', 'DCT', 'RDH'], value='LSB', label="Method")
                             ext_pass = gr.Textbox(label="Password", type="password", placeholder="if encrypted")
                             ext_bits = gr.Slider(1, 4, value=1, step=1, label="Bits/channel (LSB only)")
+                            ext_scatter = gr.Checkbox(value=False, label="Scattered (LSB only)")
                             ext_btn = gr.Button("Extract", variant="primary")
                         with gr.Column(scale=1):
                             ext_out = gr.Markdown()
-                    ext_btn.click(fn=extract_data, inputs=[ext_in, ext_pass, ext_bits, ext_method], outputs=[ext_out])
+                    ext_btn.click(fn=extract_data, inputs=[ext_in, ext_pass, ext_bits, ext_method, ext_scatter],
+                                  outputs=[ext_out])
 
                 with gr.Tab("Bit Layers"):
                     gr.Markdown(
@@ -762,11 +870,16 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                 with gr.Tab("Detect Steganography"):
                     with gr.Row():
                         with gr.Column(scale=1):
-                            det_in = gr.Image(label="Image to analyze", type="numpy", height=300, format="png")
+                            # gr.File, not gr.Image: Gradio re-encodes images, which would erase
+                            # appended data, metadata and JPEG structure before analysis.
+                            det_in = gr.File(label="Image to analyze (analysed byte-for-byte)",
+                                             type="filepath", file_types=["image"])
                             with gr.Row():
-                                gr.Button("Load clean sample").click(fn=sample_clean_image, outputs=[det_in])
-                                gr.Button("Load LSB stego sample").click(fn=sample_lsb_stego_image, outputs=[det_in])
-                            det_sens = gr.Slider(1, 10, value=5, step=1, label="Sensitivity")
+                                gr.Button("Clean sample").click(fn=sample_clean_file, outputs=[det_in])
+                                gr.Button("LSB stego sample").click(fn=sample_lsb_stego_file, outputs=[det_in])
+                                gr.Button("Appended-data sample").click(fn=sample_appended_data_file, outputs=[det_in])
+                            det_sens = gr.Slider(1, 10, value=5, step=1,
+                                                 label="Sensitivity (higher flags smaller payloads)")
                             det_btn = gr.Button("Run RAT Finder", variant="primary")
                         with gr.Column(scale=1):
                             with gr.Row():
@@ -778,10 +891,12 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                 with gr.Tab("Check Image"):
                     with gr.Row():
                         with gr.Column(scale=1):
-                            val_in = gr.Image(label="Image to validate", type="numpy", height=300, format="png")
+                            val_in = gr.File(label="Image to validate (checked byte-for-byte)",
+                                             type="filepath", file_types=["image"])
                             with gr.Row():
-                                gr.Button("Load clean sample").click(fn=sample_clean_image, outputs=[val_in])
-                                gr.Button("Load damaged sample").click(fn=sample_damaged_image, outputs=[val_in])
+                                gr.Button("Clean sample").click(fn=sample_clean_file, outputs=[val_in])
+                                gr.Button("Truncated JPEG").click(fn=sample_truncated_jpeg_file, outputs=[val_in])
+                                gr.Button("Visual-damage sample").click(fn=sample_damaged_file, outputs=[val_in])
                             val_sens = gr.Slider(1, 10, value=5, step=1, label="Validation sensitivity")
                             val_vis = gr.Checkbox(value=True, label="Visual corruption check")
                             val_btn = gr.Button("Check Integrity", variant="primary")
@@ -822,12 +937,14 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                         stego_password = gr.Textbox(label="--password", type="password", placeholder="optional")
                         stego_dct = gr.Checkbox(label="--dct  (use DCT mode)")
                         stego_bits = gr.Dropdown([1, 2, 3, 4], value=1, label="--bits (LSB bits/channel)")
-                        stego_quality = gr.Slider(50, 100, value=95, step=5, label="--quality (DCT only)")
+                        stego_scatter = gr.Checkbox(label="--scatter  (password-seeded pixel order, LSB)")
+                        stego_matching = gr.Checkbox(label="--matching  (LSB matching, hide only)")
                 stego_cmd_out = gr.Code(label="Generated command", language="shell", interactive=False)
-                for c in [stego_sub, stego_image, stego_data, stego_output, stego_password, stego_dct, stego_bits, stego_quality]:
+                for c in [stego_sub, stego_image, stego_data, stego_output, stego_password, stego_dct,
+                          stego_bits, stego_scatter, stego_matching]:
                     c.change(fn=_build_stego_cmd,
                              inputs=[stego_sub, stego_image, stego_data, stego_output,
-                                     stego_password, stego_dct, stego_bits, stego_quality],
+                                     stego_password, stego_dct, stego_bits, stego_scatter, stego_matching],
                              outputs=[stego_cmd_out])
 
             with gr.Column(visible=False) as cli_rat_col:

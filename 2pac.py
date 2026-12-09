@@ -27,9 +27,7 @@ def cmd_hide(args):
             args.image, args.data, output, password=args.password
         )
     elif args.dct:
-        print("WARNING: DCT mode is non-functional — extraction does not reliably roundtrip.")
-        print("         Use LSB (default) for reliable embedding. Proceeding anyway...\n")
-        embedder = DctStegEmbedder(quality=args.quality)
+        embedder = DctStegEmbedder()
         success, msg, stats = embedder.embed_data(
             args.image, args.data, output, password=args.password
         )
@@ -39,7 +37,8 @@ def cmd_hide(args):
             args.image, args.data, output,
             password=args.password,
             bits_per_channel=args.bits,
-            scatter=args.scatter
+            scatter=args.scatter,
+            matching=args.matching,
         )
 
     print(msg)
@@ -57,7 +56,6 @@ def cmd_extract(args):
             args.image, password=args.password, restore_path=restore
         )
     elif args.dct:
-        print("WARNING: DCT mode is non-functional — extraction does not reliably roundtrip.\n")
         embedder = DctStegEmbedder()
         success, msg, data = embedder.extract_data(
             args.image, password=args.password
@@ -87,18 +85,24 @@ def main():
     p_hide.add_argument('--image', required=True, help='Input image path')
     p_hide.add_argument('--data', required=True, help='Text to hide')
     p_hide.add_argument('--output', help='Output path (default: <input>_stego.png)')
-    p_hide.add_argument('--password', help='Encryption password')
-    p_hide.add_argument('--dct', action='store_true', help='Use DCT (experimental, lower capacity)')
-    p_hide.add_argument('--bits', type=int, default=1, help='LSB bits per channel 1-4 (default: 1)')
-    p_hide.add_argument('--quality', type=int, default=95, help='DCT quality (default: 95)')
-    p_hide.add_argument('--scatter', action='store_true', help='Scatter bits across non-sequential pixels (harder to detect)')
+    p_hide.add_argument('--password', help='Encrypt with AES-256-GCM (Argon2id key derivation)')
+    p_hide.add_argument('--dct', action='store_true',
+                        help='Hide in DCT coefficients: lower capacity, survives JPEG re-save at quality ~95')
+    p_hide.add_argument('--bits', type=int, default=1, choices=range(1, 5), metavar='{1-4}',
+                        help='LSB bits per channel (default: 1)')
+    p_hide.add_argument('--quality', type=int, default=95, help=argparse.SUPPRESS)  # legacy, ignored
+    p_hide.add_argument('--scatter', action='store_true',
+                        help='Scatter bits over a password-seeded pixel order (defeats the sequential chi-square attack)')
+    p_hide.add_argument('--matching', action='store_true',
+                        help='LSB matching (±1) instead of replacement: defeats RS/SPA/WS/chi-square detectors (1 bit only)')
     p_hide.add_argument('--rdh', action='store_true', help='Use reversible data hiding (lossless, lower capacity)')
 
     p_ext = sub.add_parser('extract', help='Extract hidden data from an image')
     p_ext.add_argument('--image', required=True, help='Image to extract from')
     p_ext.add_argument('--password', help='Decryption password')
     p_ext.add_argument('--dct', action='store_true', help='DCT extraction (default: LSB)')
-    p_ext.add_argument('--bits', type=int, default=1, help='LSB bits per channel (default: 1)')
+    p_ext.add_argument('--bits', type=int, default=1, choices=range(1, 5), metavar='{1-4}',
+                       help='LSB bits per channel (default: 1)')
     p_ext.add_argument('--scatter', action='store_true', help='Use scattered pixel order (must match embedding)')
     p_ext.add_argument('--rdh', action='store_true', help='Extract from reversible data hiding image')
     p_ext.add_argument('--restore', help='Save restored original image to this path (RDH only)')

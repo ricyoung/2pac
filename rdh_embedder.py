@@ -22,12 +22,13 @@ can locate the embedded bits without access to the original image.
 """
 
 import hashlib
-import struct
 from typing import Optional, Tuple
 
 import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
+
+import stego_payload as sp
 
 
 class RdhEmbedder:
@@ -93,32 +94,18 @@ class RdhEmbedder:
             capacity = max(0, (peak_count - self._HEADER_BITS) // 8)
 
             # --- prepare payload ---------------------------------------
-            if password:
-                data_bytes = self._encrypt_data(data, password)
-                is_encrypted = True
-            else:
-                data_bytes = data.encode('utf-8')
-                is_encrypted = False
-
-            data_length = len(data_bytes)
-            if data_length > capacity:
+            needed = sp.encoded_size(data, password)
+            if needed > capacity:
                 return (
                     False,
                     f"Data too large! Maximum: {capacity} bytes, "
-                    f"Provided: {data_length} bytes",
+                    f"Provided: {needed} bytes",
                     {},
                 )
-
-            checksum = hashlib.md5(data_bytes).digest()[:8]
-            encrypted_flag = b'\x01' if is_encrypted else b'\x00'
-            header = (
-                self.MAGIC_NUMBER
-                + encrypted_flag
-                + struct.pack('<I', data_length)
-                + checksum
+            framed, data_length, is_encrypted = sp.build_payload(
+                self.MAGIC_NUMBER, data, password
             )
-            full_payload = header + data_bytes
-            bit_string = ''.join(format(b, '08b') for b in full_payload)
+            bit_string = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
 
             # --- histogram shift + embedding ---------------------------
             self._shift_histogram(green, peak, zero)
@@ -177,66 +164,36 @@ class RdhEmbedder:
             green = img_array[:, :, 1].copy()
 
             # --- extract bits ------------------------------------------
-            total_bits_needed = self._HEADER_BITS  # start with header
-            bit_string = self._extract_bits(green, peak, zero, total_bits_needed)
-
-            if len(bit_string) < self._HEADER_BITS:
+            bits = self._extract_bits(green, peak, zero, self._HEADER_BITS)
+            if len(bits) < self._HEADER_BITS:
                 return False, "Not enough peak pixels to read header", ""
+            try:
+                flag, data_length, checksum = sp.parse_header(
+                    np.packbits(bits).tobytes(), self.MAGIC_NUMBER
+                )
+            except sp.PayloadError as exc:
+                return False, str(exc), ""
 
-            # Parse header
-            header_bytes = self._bits_to_bytes(bit_string[: self._HEADER_BITS])
-            magic = bytes(header_bytes[:4])
-            if magic != self.MAGIC_NUMBER:
-                return False, "No hidden data found (invalid magic number)", ""
+            total_bits = (self._HEADER_BYTES + data_length) * 8
+            bits = self._extract_bits(green, peak, zero, total_bits)
+            if len(bits) < total_bits:
+                return False, "No hidden data found (invalid length in header)", ""
+            data_bytes = np.packbits(bits).tobytes()[self._HEADER_BYTES:]
 
-            offset = 4
-            is_encrypted = header_bytes[offset] == 1
-            offset += 1
-            data_length = struct.unpack(
-                '<I', bytes(header_bytes[offset : offset + 4])
-            )[0]
-            offset += 4
-            stored_checksum = bytes(header_bytes[offset : offset + 8])
-
-            # Now extract the full payload (header + data)
-            total_bits_needed = (self._HEADER_BYTES + data_length) * 8
-            bit_string = self._extract_bits(green, peak, zero, total_bits_needed)
-
-            all_bytes = self._bits_to_bytes(bit_string)
-            data_bytes = bytes(
-                all_bytes[self._HEADER_BYTES : self._HEADER_BYTES + data_length]
-            )
-
-            # Verify checksum
-            if hashlib.md5(data_bytes).digest()[:8] != stored_checksum:
+            if hashlib.md5(data_bytes).digest()[:8] != checksum:
                 return False, "Data corruption detected (checksum mismatch)", ""
 
             # --- reverse histogram shift (restore image) ----------------
+            # Restoration needs only an intact payload, not the password.
             self._reverse_shift(green, peak, zero)
-
             if restore_path:
                 img_array[:, :, 1] = green
-                restored = Image.fromarray(img_array, img.mode)
-                restored.save(restore_path, 'PNG')
+                Image.fromarray(img_array, img.mode).save(restore_path, 'PNG')
 
-            # --- decrypt / decode --------------------------------------
-            if is_encrypted:
-                if not password:
-                    return (
-                        False,
-                        "Data is encrypted but no password provided",
-                        "",
-                    )
-                try:
-                    data_str = self._decrypt_data(data_bytes, password)
-                except Exception as exc:
-                    return (
-                        False,
-                        f"Decryption failed (wrong password?): {exc}",
-                        "",
-                    )
-            else:
-                data_str = data_bytes.decode('utf-8', errors='replace')
+            try:
+                data_str = sp.decode_body(flag, data_bytes, checksum, password)
+            except sp.PayloadError as exc:
+                return False, str(exc), ""
 
             return True, f"Successfully extracted {data_length} bytes", data_str
 
@@ -295,52 +252,35 @@ class RdhEmbedder:
         Mutates *green* in place.
         """
         if zero > peak:
-            # Shift bins (peak, zero] up by 1 → gap at peak+1
-            # Process from high to low to avoid double-shifting.
-            for v in range(zero, peak, -1):
-                green[green == v] = v + 1
+            # Shift bins (peak, zero) up by 1 → gap at peak+1
+            green[(green > peak) & (green < zero)] += 1
         else:
-            # Shift bins [zero, peak) down by 1 → gap at peak-1
-            # Process from low to high to avoid double-shifting.
-            for v in range(zero, peak):
-                green[green == v] = v - 1
+            # Shift bins (zero, peak) down by 1 → gap at peak-1
+            green[(green > zero) & (green < peak)] -= 1
 
     @staticmethod
     def _embed_bits(
-        green: np.ndarray, peak: int, zero: int, bit_string: str
+        green: np.ndarray, peak: int, zero: int, bits: np.ndarray
     ) -> None:
-        """Embed *bit_string* into peak-value pixels of *green* (in place).
+        """Embed *bits* (uint8 0/1 array) into peak-value pixels (in place).
 
         bit 1 → shift pixel into the gap (peak±1); bit 0 → leave as-is.
         Pixels are scanned in row-major (C) order.
         """
         gap = peak + 1 if zero > peak else peak - 1
-        flat = green.ravel()
-        bit_idx = 0
-        for i in range(flat.size):
-            if bit_idx >= len(bit_string):
-                break
-            if flat[i] == peak:
-                if bit_string[bit_idx] == '1':
-                    flat[i] = gap
-                bit_idx += 1
+        flat = green.reshape(-1)
+        idx = np.flatnonzero(flat == peak)[: len(bits)]
+        flat[idx[np.asarray(bits[: len(idx)], dtype=bool)]] = gap
 
     @staticmethod
     def _extract_bits(
         green: np.ndarray, peak: int, zero: int, count: int
-    ) -> str:
+    ) -> np.ndarray:
         """Read up to *count* bits from peak / gap pixels (row-major)."""
         gap = peak + 1 if zero > peak else peak - 1
-        flat = green.ravel()
-        bits: list[str] = []
-        for i in range(flat.size):
-            if len(bits) >= count:
-                break
-            if flat[i] == peak:
-                bits.append('0')
-            elif flat[i] == gap:
-                bits.append('1')
-        return ''.join(bits)
+        flat = green.reshape(-1)
+        idx = np.flatnonzero((flat == peak) | (flat == gap))[:count]
+        return (flat[idx] == gap).astype(np.uint8)
 
     @staticmethod
     def _reverse_shift(green: np.ndarray, peak: int, zero: int) -> None:
@@ -358,33 +298,24 @@ class RdhEmbedder:
         if zero > peak:
             # gap = peak+1; displaced bins are peak+2 .. zero
             green[green == peak + 1] = peak
-            for v in range(peak + 2, zero + 1):
-                green[green == v] = v - 1
+            green[(green > peak + 1) & (green <= zero)] -= 1
         else:
             # gap = peak-1; displaced bins are zero .. peak-2
             green[green == peak - 1] = peak
-            for v in range(peak - 2, zero - 1, -1):
-                green[green == v] = v + 1
+            green[(green < peak - 1) & (green >= zero)] += 1
 
     # ------------------------------------------------------------------
-    # Encryption (same XOR scheme as StegEmbedder)
+    # Encryption (shared AES-GCM scheme, see stego_payload)
     # ------------------------------------------------------------------
 
     @staticmethod
     def _encrypt_data(data: str, password: str) -> bytes:
-        """XOR-encrypt *data* with a SHA-256-derived key."""
-        key = hashlib.sha256(password.encode()).digest()
-        data_bytes = data.encode('utf-8')
-        return bytes(b ^ key[i % len(key)] for i, b in enumerate(data_bytes))
+        """AES-256-GCM with an Argon2id key (see stego_payload)."""
+        return sp.encrypt(data.encode('utf-8'), password)
 
     @staticmethod
     def _decrypt_data(encrypted_data: bytes, password: str) -> str:
-        """Decrypt XOR-encrypted data."""
-        key = hashlib.sha256(password.encode()).digest()
-        decrypted = bytes(
-            b ^ key[i % len(key)] for i, b in enumerate(encrypted_data)
-        )
-        return decrypted.decode('utf-8', errors='replace')
+        return sp.decrypt(encrypted_data, password).decode('utf-8', errors='replace')
 
     # ------------------------------------------------------------------
     # Bit / byte helpers

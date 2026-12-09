@@ -1,9 +1,10 @@
-Pillow
+Pillow>=10.0
+numpy>=1.26
+scipy>=1.11
+cryptography>=44.0   # AES-256-GCM + Argon2id for password-protected payloads
 tqdm
 humanize
 colorama
-numpy
-scipy
 matplotlib
 gradio>=6.0.0
 pytest

@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  push:
+    branches-ignore: [main]   # main is tested by sync-to-hf.yml before deploying
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Smoke-test the CLIs
+        run: |
+          python -c "from PIL import Image; import numpy as np; Image.fromarray(np.random.randint(0,256,(64,64,3),dtype=np.uint8)).save('cover.png')"
+          python 2pac.py hide --image cover.png --data "ci check" --password pw --output out.png
+          python 2pac.py extract --image out.png --password pw | grep -q "ci check"
+          python ratfinder.py check out.png

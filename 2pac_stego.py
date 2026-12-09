@@ -18,7 +18,7 @@ def cmd_hide(args):
     output = args.output or os.path.splitext(args.image)[0] + '_stego.png'
 
     if args.dct:
-        embedder = DctStegEmbedder(quality=args.quality)
+        embedder = DctStegEmbedder()
         success, msg, stats = embedder.embed_data(
             args.image, args.data, output, password=args.password
         )
@@ -61,11 +61,7 @@ def cmd_detect(args):
 
     target = args.path
     if os.path.isfile(target):
-        sensitivity = args.sensitivity
-        sens_map = {'low': 'low', 'medium': 'medium', 'high': 'high'}
-        confidence, details = rat_finder.analyze_image(
-            target, sensitivity=sens_map.get(sensitivity, 'medium')
-        )
+        _, confidence, details = rat_finder.analyze_image(target, sensitivity=args.sensitivity)
 
         if confidence >= 70:
             label = "HIGH SUSPICION"
@@ -75,11 +71,13 @@ def cmd_detect(args):
             label = "LOW SUSPICION"
 
         print(f"Confidence: {confidence:.1f}% - {label}")
-        for d in details:
-            print(f"  - {d}")
+        for name, result in details.items():
+            if isinstance(result, dict):
+                status = "SUSPICIOUS" if result.get('suspicious') else "clean"
+                print(f"  - {name}: {result.get('confidence', 0):.0f}% {status}")
+        return 0
 
     elif os.path.isdir(target):
-        import logging
         from utils import setup_logging
         setup_logging(args.verbose, args.no_color)
 

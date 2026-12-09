@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 import numpy as np
 
+import stego_payload
 from steg_embedder import StegEmbedder
 
 
@@ -47,6 +48,18 @@ def temp_png_path(rgb_image):
 
 
 @pytest.fixture
+def temp_large_png_path():
+    """64x64 RGB cover: room for the 48-byte AES-GCM envelope."""
+    arr = np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)
+    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+        Image.fromarray(arr, 'RGB').save(f.name, 'PNG')
+        path = f.name
+    yield path
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+@pytest.fixture
 def temp_output_path():
     """Create a temporary output file path."""
     with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
@@ -59,26 +72,26 @@ def temp_output_path():
 class TestCapacity:
     def test_rgb_capacity_basic(self, embedder, rgb_image):
         cap = embedder.calculate_capacity(rgb_image, bits_per_channel=1)
-        # 16x16x3 = 768 bits, minus header (16 * 8 = 128 bits) = 640 bits / 8 = 80 bytes
-        assert cap == 80
+        # 16x16x3 = 768 bits, minus 17-byte header (136 bits) = 632 bits / 8 = 79 bytes
+        assert cap == 79
 
     def test_rgba_capacity(self, embedder, rgba_image):
         cap = embedder.calculate_capacity(rgba_image, bits_per_channel=1)
-        # 16x16x4 = 1024 bits, minus 128 header = 896 / 8 = 112 bytes
-        assert cap == 112
+        # 16x16x4 = 1024 bits, minus 136 header = 888 / 8 = 111 bytes
+        assert cap == 111
 
     def test_capacity_scales_with_bits(self, embedder, rgb_image):
         cap1 = embedder.calculate_capacity(rgb_image, bits_per_channel=1)
         cap2 = embedder.calculate_capacity(rgb_image, bits_per_channel=2)
         # 2 bits should give roughly 2x capacity
-        assert cap2 == 176
+        assert cap2 == 175
 
     def test_capacity_scales_with_size(self, embedder, rgb_image, large_rgb_image):
         cap_small = embedder.calculate_capacity(rgb_image, bits_per_channel=1)
         cap_large = embedder.calculate_capacity(large_rgb_image, bits_per_channel=1)
         assert cap_large > cap_small
         # 64*64 vs 16*16 = 4096/256 = 16x pixels -> roughly 16x capacity
-        assert cap_large == 1520
+        assert cap_large == 1519
 
     def test_unsupported_mode_raises(self, embedder):
         img = Image.new('L', (10, 10))  # Grayscale
@@ -87,11 +100,11 @@ class TestCapacity:
 
     def test_max_bits_per_channel(self, embedder, rgb_image):
         cap = embedder.calculate_capacity(rgb_image, bits_per_channel=4)
-        assert cap == 368
+        assert cap == 367
 
     def test_last_capacity_updated(self, embedder, rgb_image):
         embedder.calculate_capacity(rgb_image)
-        assert embedder.last_capacity == 80
+        assert embedder.last_capacity == 79
 
 
 class TestEmbedExtractRoundTrip:
@@ -110,11 +123,11 @@ class TestEmbedExtractRoundTrip:
         assert success2
         assert extracted == message
 
-    def test_round_trip_with_password(self, embedder, temp_png_path, temp_output_path):
+    def test_round_trip_with_password(self, embedder, temp_large_png_path, temp_output_path):
         message = "Secret message with 🔒 encryption"
         password = "my-secret-key"
         success, msg, stats = embedder.embed_data(
-            temp_png_path, message, temp_output_path,
+            temp_large_png_path, message, temp_output_path,
             password=password, bits_per_channel=1
         )
         assert success
@@ -252,10 +265,10 @@ class TestExtractErrors:
         success, msg, extracted = embedder.extract_data(
             temp_output_path, password="wrong", bits_per_channel=1
         )
-        # With XOR encryption, wrong password produces garbage text but
-        # checksum is on encrypted bytes so extraction still "succeeds"
-        assert success
-        assert extracted != message
+        # AES-GCM authenticates the ciphertext: a wrong password is detected
+        assert not success
+        assert "password" in msg.lower()
+        assert extracted == ""
 
     def test_missing_password_for_encrypted(self, embedder, temp_png_path, temp_output_path):
         message = "Secret"
@@ -296,7 +309,7 @@ class TestEmbedErrors:
 
 
 class TestEncryption:
-    def test_xor_encryption_decryption(self, embedder):
+    def test_encryption_decryption(self, embedder):
         original = "Test data for encryption"
         password = "test-key"
         encrypted = embedder._encrypt_data(original, password)
@@ -313,7 +326,7 @@ class TestEncryption:
 
     def test_empty_data_encryption(self, embedder):
         encrypted = embedder._encrypt_data("", "key")
-        assert encrypted == b""
+        assert len(encrypted) == stego_payload.AEAD_OVERHEAD
         decrypted = embedder._decrypt_data(encrypted, "key")
         assert decrypted == ""
 
@@ -491,23 +504,121 @@ class TestPixelScattering:
         assert success2
         assert extracted == message
 
-    def test_scatter_deterministic(self, embedder, temp_png_path):
-        """Same password produces same permutation → same output."""
-        import tempfile
-        msg = "determinism check"
-        paths = []
-        for _ in range(2):
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                paths.append(f.name)
-            embedder.embed_data(
-                temp_png_path, msg, paths[-1],
-                password="same", bits_per_channel=1, scatter=True
-            )
+    def test_scatter_deterministic(self, embedder):
+        """Same password produces the same permutation; different ones don't."""
+        a = embedder._pixel_order(1000, "same", True)
+        b = embedder._pixel_order(1000, "same", True)
+        c = embedder._pixel_order(1000, "other", True)
+        assert np.array_equal(a, b)
+        assert not np.array_equal(a, c)
+
+
+def _legacy_embed(cover_path, out_path, text, password=None, scatter=False):
+    """Reproduce the pre-AES (v1) embedding exactly, to test backward compatibility."""
+    import hashlib, struct
+    data = text.encode('utf-8')
+    flag = b'\x00'
+    if password:
+        data = stego_payload.xor_legacy(data, password)
+        flag = b'\x01'
+    framed = b'2PAC' + flag + struct.pack('<I', len(data)) + hashlib.md5(data).digest()[:8] + data
+    bits = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
+    arr = np.array(Image.open(cover_path).convert('RGB'))
+    flat = arr.reshape(-1)
+    order = np.arange(flat.size)
+    if scatter:
+        order = np.random.default_rng(stego_payload.legacy_scatter_seed(password)).permutation(flat.size)
+    idx = order[:bits.size]
+    flat[idx] = (flat[idx] & 0xFE) | bits
+    Image.fromarray(arr).save(out_path, 'PNG')
+
+
+class TestRegressions:
+    def test_full_capacity_round_trip(self, embedder, temp_png_path, temp_output_path):
+        """Filling to the reported capacity must round-trip (was off by one byte)."""
+        cap = embedder.calculate_capacity(Image.open(temp_png_path))
+        message = "Z" * cap
+        ok, msg, _ = embedder.embed_data(temp_png_path, message, temp_output_path)
+        assert ok, msg
+        ok, msg, out = embedder.extract_data(temp_output_path)
+        assert ok, msg
+        assert out == message
+
+    def test_over_capacity_by_one_rejected(self, embedder, temp_png_path, temp_output_path):
+        cap = embedder.calculate_capacity(Image.open(temp_png_path))
+        ok, msg, _ = embedder.embed_data(temp_png_path, "Z" * (cap + 1), temp_output_path)
+        assert not ok
+        assert "large" in msg.lower()
+
+    def test_password_capacity_accounts_for_envelope(self, embedder, temp_png_path, temp_output_path):
+        cap = embedder.calculate_capacity(Image.open(temp_png_path))
+        n = cap - stego_payload.AEAD_OVERHEAD
+        assert embedder.embed_data(temp_png_path, "a" * n, temp_output_path, password="pw")[0]
+        assert not embedder.embed_data(temp_png_path, "a" * (n + 1), temp_output_path, password="pw")[0]
+        ok, _, out = embedder.extract_data(temp_output_path, password="pw")
+        assert ok and out == "a" * n
+
+    def test_ciphertext_is_salted(self, embedder):
+        assert embedder._encrypt_data("same", "pw") != embedder._encrypt_data("same", "pw")
+
+    def test_invalid_length_header_rejected(self, embedder, temp_png_path, temp_output_path):
+        """A header claiming more data than the image holds is rejected, not over-read."""
+        import struct
+        framed = b'2PAC\x00' + struct.pack('<I', 10_000_000) + b'\x00' * 8
+        bits = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
+        arr = np.array(Image.open(temp_png_path))
+        flat = arr.reshape(-1)
+        flat[:bits.size] = (flat[:bits.size] & 0xFE) | bits
+        Image.fromarray(arr).save(temp_output_path)
+        ok, msg, _ = embedder.extract_data(temp_output_path)
+        assert not ok
+        assert "length" in msg.lower()
+
+
+class TestLegacyCompatibility:
+    def test_legacy_plain(self, embedder, temp_png_path, temp_output_path):
+        _legacy_embed(temp_png_path, temp_output_path, "old image")
+        assert embedder.extract_data(temp_output_path) == (True, "Successfully extracted 9 bytes", "old image")
+
+    def test_legacy_xor_password(self, embedder, temp_png_path, temp_output_path):
+        _legacy_embed(temp_png_path, temp_output_path, "old secret", password="pw")
+        ok, _, out = embedder.extract_data(temp_output_path, password="pw")
+        assert ok and out == "old secret"
+
+    def test_legacy_scatter_password(self, embedder, temp_png_path, temp_output_path):
+        _legacy_embed(temp_png_path, temp_output_path, "old scatter", password="pw", scatter=True)
+        ok, _, out = embedder.extract_data(temp_output_path, password="pw", scatter=True)
+        assert ok and out == "old scatter"
+
+
+class TestLsbMatching:
+    def test_round_trip(self, embedder, temp_large_png_path, temp_output_path):
+        ok, msg, stats = embedder.embed_data(temp_large_png_path, "matching!", temp_output_path, matching=True)
+        assert ok, msg
+        assert stats['matching'] is True
+        ok, _, out = embedder.extract_data(temp_output_path)
+        assert ok and out == "matching!"
+
+    def test_changes_are_plus_minus_one(self, embedder, temp_large_png_path, temp_output_path):
+        embedder.embed_data(temp_large_png_path, "x" * 200, temp_output_path, matching=True)
+        a = np.array(Image.open(temp_large_png_path)).astype(int)
+        b = np.array(Image.open(temp_output_path)).astype(int)
+        assert np.abs(a - b).max() == 1
+
+    def test_saturated_pixels_stay_in_range(self, embedder, temp_output_path):
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+            arr = np.zeros((32, 32, 3), dtype=np.uint8)
+            arr[16:] = 255
+            Image.fromarray(arr).save(f.name)
+            cover = f.name
         try:
-            img1 = np.array(Image.open(paths[0]))
-            img2 = np.array(Image.open(paths[1]))
-            assert np.array_equal(img1, img2)
+            ok, _, _ = embedder.embed_data(cover, "edge" * 20, temp_output_path, matching=True)
+            assert ok
+            assert embedder.extract_data(temp_output_path)[2] == "edge" * 20
         finally:
-            for p in paths:
-                if os.path.exists(p):
-                    os.unlink(p)
+            os.unlink(cover)
+
+    def test_matching_requires_one_bit(self, embedder, temp_large_png_path, temp_output_path):
+        ok, msg, _ = embedder.embed_data(temp_large_png_path, "x", temp_output_path,
+                                         bits_per_channel=2, matching=True)
+        assert not ok

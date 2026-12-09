@@ -65,7 +65,9 @@ def test_subprocess_validation():
         ("/tmp/file&evil&.jpg", False, "Ampersand injection"),
         ("/tmp/file|evil|.jpg", False, "Pipe injection"),
         ("/tmp/file>output.txt", False, "Redirect injection"),
-        ("/tmp/../../../etc/passwd", False, "Path traversal"),
+        # '..' segments are no longer rejected: the path is passed to
+        # subprocess as a list argument (no shell), so it can only name a file.
+        ("/nonexistent/dir/file.jpg", False, "Missing file"),
         ("/tmp/file\x00.jpg", False, "Null byte injection"),
     ]
 

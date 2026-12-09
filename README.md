@@ -38,24 +38,31 @@ python ratfinder.py check broken.jpg --check-visual
 
 ### 2PAC - Put Data In
 
-2PAC is a steganography tool. It hides text inside images using two methods:
+2PAC is a steganography tool. It hides text inside images using these methods:
 
-| Method | How it works | Capacity | Status |
+| Method | How it works | Capacity | Survives |
 |---|---|---|---|
-| **LSB** | Modifies the least significant bit of pixel values - invisible to the eye | ~375 KB per megapixel | Stable |
-| **LSB + Scatter** | Password-seeded pixel permutation — bits scattered non-sequentially | Same as LSB | Stable |
-| **RDH** | Reversible data hiding via histogram shifting — original image perfectly restored | Low (depends on histogram peak) | Stable |
-| **DCT** | Hides data in frequency-domain coefficients - harder to detect | ~116 bytes per 256×256 image | Non-functional (extraction fails) |
+| **LSB** | Overwrites the least significant bit(s) of pixel values; invisible to the eye | ~375 KB per megapixel | PNG only |
+| **LSB matching** (`--matching`) | Nudges a pixel ±1 instead of overwriting its bit. Same extraction, but the statistical fingerprint RAT Finder looks for is gone | ~375 KB per megapixel | PNG only |
+| **LSB + Scatter** (`--scatter`) | Password-seeded pixel order instead of top-left-first | Same as LSB | PNG only |
+| **RDH** (`--rdh`) | Reversible data hiding via histogram shifting; original image perfectly restored | Low (depends on histogram peak) | PNG only |
+| **DCT** (`--dct`) | Quantization index modulation of mid-frequency luminance DCT coefficients on JPEG's 8×8 grid | ~1.5 KB per megapixel | PNG, and JPEG re-save at quality ~95 |
 
 ```bash
 # Hide a message
 python 2pac.py hide --image photo.png --data "secret message" --output out.png
 
-# Encrypted
+# Encrypted (AES-256-GCM, Argon2id key derivation)
 python 2pac.py hide --image photo.png --data "secret" --password hunter2 --output out.png
 
-# Scattered (password-seeded pixel permutation — harder to detect)
+# LSB matching: invisible to RS / SPA / WS / chi-square detectors
+python 2pac.py hide --image photo.png --data "secret" --matching --output out.png
+
+# Scattered (password-seeded pixel order)
 python 2pac.py hide --image photo.png --data "secret" --password key --scatter --output out.png
+
+# DCT: lower capacity, but survives re-saving as JPEG (quality ~95)
+python 2pac.py hide --image photo.png --data "secret" --dct --output out.png
 
 # Reversible data hiding (lossless — original image restored on extraction)
 python 2pac.py hide --image photo.png --data "secret" --rdh --output out.png
@@ -65,13 +72,16 @@ python 2pac.py extract --image out.png
 python 2pac.py extract --image out.png --password hunter2
 python 2pac.py extract --image out.png --password key --scatter
 python 2pac.py extract --image out.png --rdh --restore original.png
+python 2pac.py extract --image out.jpg --dct
 ```
 
 **Key details:**
-- Output is always PNG - JPEG compression destroys hidden data
-- Optional XOR encryption with SHA-256 password hashing
-- 1–4 bits per channel: 1 is undetectable, 4 gives more capacity but is visible in smooth areas
+- Output is always PNG. JPEG compression destroys LSB/RDH data; DCT mode survives a JPEG re-save at quality ~95
+- Passwords use **AES-256-GCM** with an **Argon2id**-derived key (RFC 9106 parameters). A wrong password is reported as wrong instead of returning garbage, and tampering is detected. The password adds a 48-byte envelope to the payload
+- Images made with older versions of 2PAC (XOR encryption, SHA-256 scatter seed) still extract
+- 1–4 bits per channel: 1 is invisible, 4 gives more capacity but is visible in smooth areas
 - A 1000×1000 image with 1 bit/channel hides ~375 KB
+- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching defeats all four structural detectors on photographs
 
 What does 375 KB of text look like?
 
@@ -90,19 +100,20 @@ So a single 1000×1000 photo can hide roughly a full novel's worth of text. A 4K
 
 RAT Finder detects two kinds of image problems:
 
-**Steganography detection** - Nine forensic techniques that analyze an image for signs of hidden data:
+**Steganography detection:** ten forensic techniques. Three of them decide the verdict; the rest add context.
 
-| # | Technique | What it detects |
+| Technique | What it detects | Role |
 |---|---|---|
-| 1 | LSB Chi-Squared | Statistical randomness in least-significant bits |
-| 2 | Histogram Analysis | "Comb patterns" from systematic LSB modification |
-| 3 | Error Level Analysis | Compression inconsistencies from tampering |
-| 4 | Visual Noise | Channel-specific noise imbalances from data embedding |
-| 5 | Metadata Inspection | Known steganography tool signatures in EXIF |
-| 6 | File Size Anomalies | Suspiciously large or small files |
-| 7 | Trailing Data | Data appended after end-of-file markers |
-| 8 | RS Analysis | Regular/Singular group asymmetry from LSB embedding (Fridrich 2001) |
-| 9 | Sample Pair Analysis | Adjacent-pair statistics estimate LSB modification rate |
+| **Weighted Stego (WS)** | Estimates the fraction of pixels carrying LSB payload (Fridrich & Goljan 2004, Ker & Böhme 2008 predictor). ≈0 on clean photos; tracks the true rate for sequential *and* scattered payloads | Verdict + payload size estimate |
+| **Chi-square attack** | Pairs of values (2k, 2k+1) equalise under LSB replacement; measures how far into the image a sequential payload runs (Westfeld & Pfitzmann 1999) | Verdict |
+| **Trailing data** | Bytes appended after the JPEG/PNG end marker | Verdict |
+| **RS analysis** | Regular/Singular groups under F₁/F₋₁ flipping, solved for the embedding rate (Fridrich, Goljan & Du 2001) | Corroboration |
+| **Sample Pair Analysis** | Adjacent-pair trace sets, solved for the embedding rate (Dumitrescu, Wu & Wang 2003) | Corroboration |
+| Histogram, channel noise, file size, metadata markers, ELA | Older heuristics | Context only |
+
+`--sensitivity` sets how small a payload gets flagged: **high** ≈3% of capacity, **medium** ≈5%, **low** ≈10%. Higher sensitivity flags more and gives more false positives.
+
+**Limits:** these are structural detectors for LSB *replacement*, by far the most common technique. LSB *matching* and JPEG-domain tools (F5, J-UNIWARD...) need trained deep-learning steganalysers (e.g. SRNet) to detect reliably. A score is a reason to investigate, not proof.
 
 **Image validation** - Multi-step pipeline that checks for structural corruption:
 
@@ -116,24 +127,27 @@ RAT Finder detects two kinds of image problems:
 | External tools | Runs exiftool and ImageMagick if installed |
 
 ```bash
-# Detect steganography
+# Detect steganography (exit code 1 = suspicious)
 python ratfinder.py detect suspicious.png
 python ratfinder.py detect ./downloads --sensitivity high --workers 8
 
 # Check a single image for corruption
 python ratfinder.py check broken.jpg --check-visual
 
-# Scan a directory (dry run)
+# Scan a directory (report only; exit code 1 = corrupt files found)
 python ratfinder.py scan ./photos --thorough
 
-# Scan and repair
+# Scan and repair (originals are backed up first; repair aborts if the backup fails)
 python ratfinder.py scan ./photos --thorough --repair --backup-dir ./backups
+python ratfinder.py scan ./photos --thorough --repair --dry-run   # show what would change
 
 # Move bad files
 python ratfinder.py scan ./photos --move-to ./quarantine
 ```
 
 **Supported formats:** JPEG, PNG, GIF (repairable). TIFF, BMP, WebP, HEIC, ICO (detectable).
+
+**Safety:** repair writes to a temp file and atomically replaces the original, keeping EXIF/ICC data and every GIF frame. Images too large to check safely are reported as *skipped* and are never moved, repaired or deleted. `--move-to` never overwrites an existing file.
 
 ---
 
@@ -151,7 +165,9 @@ Modified:  R=156  G=88   B=201   →   (89→88, invisible)
 
 A 1000×1000 image can hide ~375 KB of text this way.
 
-DCT steganography operates on the frequency domain (8×8 pixel blocks) instead of pixel values directly. Much harder to detect with LSB-based forensic tools, but very low capacity (~1 bit per 64 pixels). **The current DCT implementation is non-functional** — parity changes don't survive the spatial-domain roundtrip. It is kept for research purposes.
+**DCT mode** works in the frequency domain instead. Each 8×8 block (JPEG's own grid) of the image's luminance is transformed with the DCT. Three mid-frequency coefficients are then snapped to a lattice whose even points mean 0 and odd points mean 1 (quantization index modulation). The change is applied equally to R, G and B, so only brightness changes. After rounding, every bit is read back and corrected, so extraction is exact. The wide lattice spacing means the data survives a JPEG re-save at quality ~95. The cost is capacity (3 bits per 64 pixels) and a slightly larger change (PSNR ~44 dB at full capacity).
+
+**LSB matching** writes the same bits as LSB, but when a pixel's last bit is wrong it adds or subtracts 1 at random instead of flipping the bit. Flipping always swaps 2k↔2k+1, which is exactly the fingerprint the chi-square, RS, SPA and WS detectors measure; ±1 changes don't leave it.
 
 ---
 
@@ -181,10 +197,11 @@ Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.spa
 ├── 2pac.py                 # CLI: hide + extract data
 ├── ratfinder.py            # CLI: detect stego + scan corrupt images
 ├── app.py                  # Gradio web UI
-├── steg_embedder.py        # LSB steganography engine (with pixel scattering)
+├── stego_payload.py        # Shared payload format + AES-256-GCM/Argon2id encryption
+├── steg_embedder.py        # LSB engine (replacement or matching, optional scattering)
 ├── rdh_embedder.py         # Reversible data hiding engine (histogram shifting)
-├── dct_steg.py             # DCT steganography engine (non-functional)
-├── rat_finder.py           # Steganography detection - 9 forensic techniques
+├── dct_steg.py             # DCT/QIM engine (JPEG-robust)
+├── rat_finder.py           # Steganography detection: WS, chi-square, RS, SPA + heuristics
 ├── find_bad_images/        # Image corruption scanner
 │   ├── config.py           # Format definitions
 │   ├── security.py         # File validation, path traversal prevention
@@ -192,11 +209,12 @@ Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.spa
 │   ├── processing.py       # Batch scanning, repair, sessions
 │   └── cli.py              # Internal CLI logic
 ├── utils.py                # Shared logging, sensitivity mapping
-├── tests/
-│   ├── test_steg_embedder.py  # 41 LSB + scatter tests
-│   ├── test_rdh_embedder.py   # 26 RDH tests
-│   ├── test_rat_finder.py     # 24 detection tests
-│   └── test_dct_steg.py       # 15 DCT tests (8 xfail)
+├── tests/                  # pytest suite (run: python -m pytest -q), also run by CI
+│   ├── test_steg_embedder.py  # LSB, matching, scatter, encryption, legacy images
+│   ├── test_rdh_embedder.py   # RDH
+│   ├── test_dct_steg.py       # DCT incl. JPEG survival
+│   ├── test_rat_finder.py     # detectors incl. accuracy on realistic covers
+│   └── test_find_bad_images.py # scanner, repair safety, CLI exit codes
 └── requirements.txt
 ```
 
@@ -206,7 +224,7 @@ Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.spa
 
 ### Advanced Steganography Methods
 
-2PAC currently implements LSB and DCT embedding. Several more sophisticated approaches exist that could be added:
+2PAC currently implements LSB replacement, LSB matching, RDH and DCT/QIM embedding. Several more sophisticated approaches exist that could be added:
 
 | Method | How it works | Advantage |
 |---|---|---|
@@ -220,7 +238,8 @@ Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.spa
 
 ### Detection Improvements
 
-- **Deep learning detectors** - Train CNNs on pairs of clean/stego images to catch embedding that evades statistical tests
+- **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) catch LSB matching and adaptive/JPEG-domain embedding that structural tests miss
+- **Syndrome-trellis coding (STC)** - The modern way to minimise embedding changes, used by HUGO/WOW/S-UNIWARD
 - **Calibration-based analysis** - Compare the image against a recalibrated version to detect subtle manipulation
 - **Compression-resilient detection** - Methods that still detect steganography even after the image has been re-compressed or resized
 
