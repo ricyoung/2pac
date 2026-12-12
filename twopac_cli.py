@@ -22,6 +22,7 @@ import stego_payload as sp
 from dct_steg import DctStegEmbedder
 from rdh_embedder import RdhEmbedder
 from steg_embedder import StegEmbedder
+from adaptive_steg import AdaptiveStegEmbedder
 
 _PROMPT = object()   # --password given without a value
 
@@ -76,7 +77,9 @@ def cmd_hide(args):
     password = resolve_password(args.password, confirm=True)
     secret = read_secret(args)
 
-    if args.rdh:
+    if args.adaptive:
+        success, msg, stats = AdaptiveStegEmbedder().embed_data(args.image, secret, output, password=password)
+    elif args.rdh:
         success, msg, stats = RdhEmbedder().embed_data(args.image, secret, output, password=password)
     elif args.dct:
         success, msg, stats = DctStegEmbedder().embed_data(args.image, secret, output, password=password)
@@ -95,6 +98,8 @@ def cmd_hide(args):
 
 
 def _extract(args, password):
+    if args.adaptive:
+        return AdaptiveStegEmbedder().extract_payload(args.image, password=password)
     if args.rdh:
         return RdhEmbedder().extract_payload(
             args.image, password=password, restore_path=getattr(args, 'restore', None))
@@ -203,6 +208,9 @@ def build_parser():
                         help='LSB matching (±1) instead of replacement: defeats RS/SPA/WS/chi-square detectors (1 bit only)')
     p_hide.add_argument('--rdh', action='store_true',
                         help='Reversible data hiding (lossless, lower capacity; not covert)')
+    p_hide.add_argument('--adaptive', action='store_true',
+                        help='Content-adaptive: far fewer changes, placed in texture and noise where '
+                             'they hide best. Needs --password; about half of LSB capacity')
     p_hide.set_defaults(func=cmd_hide)
 
     p_ext = sub.add_parser('extract', help='Extract hidden text or a file from an image')
@@ -216,6 +224,7 @@ def build_parser():
     p_ext.add_argument('--scatter', action='store_true', help='Use scattered pixel order (must match embedding)')
     p_ext.add_argument('--rdh', action='store_true', help='Extract from reversible data hiding image')
     p_ext.add_argument('--restore', help='Save restored original image to this path (RDH only)')
+    p_ext.add_argument('--adaptive', action='store_true', help='Extract from a content-adaptive image')
     p_ext.set_defaults(func=cmd_extract)
 
     p_up = sub.add_parser(
@@ -237,8 +246,23 @@ def build_parser():
     return parser
 
 
+def _one_method(parser, args):
+    """--adaptive, --dct and --rdh are separate methods; the LSB switches belong to none of them."""
+    chosen = [name for name in ('adaptive', 'dct', 'rdh') if getattr(args, name, False)]
+    if len(chosen) > 1:
+        parser.error('choose one of ' + ', '.join('--' + name for name in chosen))
+    if chosen:
+        clash = [flag for flag, on in (('--scatter', getattr(args, 'scatter', False)),
+                                       ('--matching', getattr(args, 'matching', False)),
+                                       ('--bits', getattr(args, 'bits', 1) != 1)) if on]
+        if clash:
+            parser.error(f"{', '.join(clash)} only apply to plain LSB, not --{chosen[0]}")
+
+
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _one_method(parser, args)
     return args.func(args)
 
 

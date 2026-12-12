@@ -43,6 +43,7 @@ py-modules = [
     "steg_embedder",
     "dct_steg",
     "rdh_embedder",
+    "adaptive_steg",
     "stego_payload",
     "rat_finder",
     "ratfinder",
