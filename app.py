@@ -1146,6 +1146,7 @@ HEADER_HTML = """
 
 FOOTER_HTML = """
 <footer class="tp-foot">
+  <span>Made by Richard Young, University of Nevada, Las Vegas</span>
   <span>In memory of Jeff Young</span>
   <a href="https://github.com/ricyoung/2pac" target="_blank" rel="noopener">Source on GitHub</a>
   <a href="https://deepneuro.ai" target="_blank" rel="noopener">DeepNeuro.AI</a>

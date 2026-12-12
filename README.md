@@ -291,7 +291,9 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ## About
 
-Created by [Richard Young](https://github.com/ricyoung) | [DeepNeuro.AI](https://deepneuro.ai)
+Created by [Richard Young](https://github.com/ricyoung), University of Nevada, Las Vegas | [CV](https://cv.deepneuro.ai) | [DeepNeuro.AI](https://deepneuro.ai)
+
+To cite this software, use the "Cite this repository" button on GitHub (it reads `CITATION.cff`).
 
 *In memory of Jeff Young. All Eyez On Your Images.*
 
