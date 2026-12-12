@@ -104,11 +104,13 @@ class DctStegEmbedder:
     def embed_data(
         self,
         image_path: str,
-        data: str,
+        data: sp.PayloadLike,
         output_path: str,
         password: Optional[str] = None,
     ) -> Tuple[bool, str, dict]:
+        """Hide text or a ``stego_payload.Payload`` in luminance DCT coefficients."""
         try:
+            data = sp.as_payload(data)
             with Image.open(image_path) as src:
                 img = src.convert('RGBA' if src.mode in ('RGBA', 'LA', 'PA') else 'RGB')
 
@@ -127,8 +129,9 @@ class DctStegEmbedder:
                     f"Data too large! Maximum: {capacity} bytes, Provided: {needed} bytes"
                 ), {}
 
-            framed, body_len, encrypted = sp.build_payload(MAGIC_NUMBER, data, password)
-            bits = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
+            framed = sp.build(MAGIC_NUMBER, data, password)
+            body_len, encrypted = framed.size, framed.encrypted
+            bits = np.unpackbits(np.frombuffer(framed.stream, dtype=np.uint8))
             n_slots = by * bx * len(POSITIONS)
             target = np.zeros(n_slots, dtype=np.uint8)
             target[:bits.size] = bits
@@ -202,47 +205,47 @@ class DctStegEmbedder:
         except Exception as e:
             return False, f"Error embedding data: {str(e)}", {}
 
-    def extract_data(
+    def extract_payload(
         self,
         image_path: str,
         password: Optional[str] = None,
-    ) -> Tuple[bool, str, str]:
+    ) -> Tuple[bool, str, Optional[sp.Payload]]:
+        """Extract the hidden text or file. Returns ``(success, message, payload)``."""
         try:
             with Image.open(image_path) as img:
                 rgb = np.asarray(img.convert('RGB'))
 
             by, bx = rgb.shape[0] // 8, rgb.shape[1] // 8
             n_slots = by * bx * len(POSITIONS)
-            if n_slots < sp.HEADER_BITS:
-                return False, "No hidden data found (image too small)", ""
 
-            def read(n_bits):
+            def read(n_bytes):
                 # Transform only the block rows that hold these bits. Doing
                 # the whole image first cost ~10 GB on a 169 MP image, even
                 # when it held no payload at all.
+                n_bits = n_bytes * 8
                 rows = min(by, -(-n_bits // (bx * len(POSITIONS))))
-                return _bits_from_coeffs(_read_coeffs(rgb[:rows * 8], rows, bx)).reshape(-1)
+                bits = _bits_from_coeffs(_read_coeffs(rgb[:rows * 8], rows, bx)).reshape(-1)
+                return np.packbits(bits[:n_bits]).tobytes()
 
-            bits = read(sp.HEADER_BITS)
+            if by < 1 or bx < 1 or n_slots < sp.HEADER_BITS:
+                return False, "No hidden data found (image too small)", None
             try:
-                flag, length, checksum = sp.parse_header(
-                    np.packbits(bits[:sp.HEADER_BITS]).tobytes(), MAGIC_NUMBER)
+                payload, flag = sp.read_stream(read, n_slots // 8, MAGIC_NUMBER, password)
             except sp.PayloadError as e:
-                return False, str(e), ""
-
-            total_bits = (sp.HEADER_BYTES + length) * 8
-            if total_bits > n_slots:
-                return False, "No hidden data found (invalid length in header)", ""
-            bits = read(total_bits)
-            body = np.packbits(bits[:total_bits]).tobytes()[sp.HEADER_BYTES:]
-            try:
-                text = sp.decode_body(flag, body, checksum, password)
-            except sp.PayloadError as e:
-                return False, str(e), ""
-            return True, sp.success_message(flag, length), text
+                return False, str(e), None
+            return True, sp.success_message(payload, flag), payload
 
         except Exception as e:
-            return False, f"Error extracting data: {str(e)}", ""
+            return False, f"Error extracting data: {str(e)}", None
+
+    def extract_data(
+        self,
+        image_path: str,
+        password: Optional[str] = None,
+    ) -> Tuple[bool, str, str]:
+        """Extract hidden text; see :meth:`extract_payload` for files."""
+        ok, msg, payload = self.extract_payload(image_path, password)
+        return ok, msg, sp.text_of(payload)
 
     @staticmethod
     def _basis() -> np.ndarray:

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import warnings
 
 import gradio as gr
@@ -25,7 +26,7 @@ import rat_finder
 from rdh_embedder import RdhEmbedder
 from steg_embedder import StegEmbedder
 import stego_payload
-from utils import slider_to_sensitivity
+from twopac_utils import slider_to_sensitivity
 
 
 lsb = StegEmbedder()
@@ -84,6 +85,50 @@ def _upload_problem(path):
         return (f"{_badge('TOO LARGE', 'red')}\n\nThis animation has {frames:,} frames; "
                 "that is too much to decode in the web app.")
     return None
+
+
+# Extracted files are written here for download. Private to this process;
+# old ones are pruned on each extraction.
+EXTRACT_DIR = tempfile.mkdtemp(prefix='2pac_extract_')
+atexit.register(shutil.rmtree, EXTRACT_DIR, ignore_errors=True)
+MAX_TEXT_SHOWN = 100_000
+
+
+def _offer_download(payload):
+    """Write an extracted payload to a private path Gradio can serve."""
+    now = time.time()
+    for name in os.listdir(EXTRACT_DIR):
+        old = os.path.join(EXTRACT_DIR, name)
+        if now - os.path.getmtime(old) > 600:
+            shutil.rmtree(old, ignore_errors=True)
+    folder = tempfile.mkdtemp(dir=EXTRACT_DIR)
+    # The embedded name is untrusted: safe_filename strips any directories.
+    name = stego_payload.safe_filename(payload.filename) if payload.is_file else 'extracted.txt'
+    path = os.path.join(folder, name)
+    with open(path, 'wb') as f:
+        f.write(payload.data)
+    return path
+
+
+def _secret_from(secret_text, file_obj):
+    """(payload, error): a file if one was uploaded, else the text."""
+    path = _file_path(file_obj)
+    if path:
+        if os.path.getsize(path) > MAX_FILE_MB * 1024 * 1024:
+            return None, f"The file to hide is over {MAX_FILE_MB} MB."
+        return stego_payload.Payload.from_file(path), None
+    if not secret_text or not secret_text.strip():
+        return None, "Enter text to hide, or choose a file."
+    return secret_text, None
+
+
+def _marker_line(encrypted, caveat):
+    """What someone without the password can tell. ``caveat``: what still shows."""
+    if not encrypted:
+        return ("- **Readable by others:** Yes - no password, so anyone with 2PAC can find it by "
+                "its marker and read it\n")
+    return ("- **Readable by others:** No - no marker, and without the password the hidden bits "
+            f"read as noise. {caveat}\n")
 
 
 def _array_problem(image):
@@ -365,14 +410,16 @@ def visualize_bit_layers(image, channel):
     return grid, info
 
 
-def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matching=False):
+def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matching=False,
+             file_obj=None):
     if image is None:
         return None, None, "Upload an image first."
     problem = _array_problem(image)
     if problem:
         return None, None, problem
-    if not secret_text or not secret_text.strip():
-        return None, None, "Enter text to hide."
+    secret_text, problem = _secret_from(secret_text, file_obj)
+    if problem:
+        return None, None, problem
 
     input_path = output_path = None
     try:
@@ -403,8 +450,11 @@ def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matc
         result_img = Image.open(output_path).convert('RGB')
         result = (
             f"{_badge('LSB MATCHING' if matching else 'LSB EMBEDDED', 'green')}\n\n"
-            f"- **Payload:** {stats['data_size']:,} bytes\n"
+            f"- **Hidden:** {stats['kind']}, {stats['data_size']:,} bytes after compression and encryption\n"
             f"- **Encryption:** {stats['encryption']}\n"
+            + _marker_line(stats['encrypted'],
+                           "RAT Finder cannot measure LSB matching." if stats['matching'] else
+                           "Statistical tests can still measure LSB replacement; LSB matching avoids that.") +
             f"- **Bits/channel:** {stats['bits_per_channel']}\n"
             f"- **Scattered:** {'Yes - remember to tick Scatter when extracting' if scatter else 'No'}\n"
             f"- **Capacity used:** {stats['utilization']}\n\n"
@@ -417,14 +467,15 @@ def hide_lsb(image, secret_text, password, bits_per_channel, scatter=False, matc
         _cleanup(input_path, output_path)
 
 
-def hide_dct(image, secret_text, password):
+def hide_dct(image, secret_text, password, file_obj=None):
     if image is None:
         return None, None, "Upload an image first."
     problem = _array_problem(image)
     if problem:
         return None, None, problem
-    if not secret_text or not secret_text.strip():
-        return None, None, "Enter text to hide."
+    secret_text, problem = _secret_from(secret_text, file_obj)
+    if problem:
+        return None, None, problem
 
     input_path = output_path = None
     try:
@@ -444,6 +495,8 @@ def hide_dct(image, secret_text, password):
             "It survives a JPEG re-save at quality ~95, which LSB data never does.\n\n"
             f"- **Payload:** {stats['data_size']:,} bytes\n"
             f"- **Encryption:** {'AES-256-GCM' if stats['encrypted'] else 'No'}\n"
+            + _marker_line(stats['encrypted'],
+                           "The DCT lattice itself stays detectable (RAT Finder finds it).") +
             f"- **Blocks used:** {stats['blocks_used']}/{stats['total_blocks']}\n"
             f"- **Image quality (PSNR):** {stats['psnr_db']} dB\n"
         )
@@ -455,23 +508,24 @@ def hide_dct(image, secret_text, password):
 
 
 def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
+    """Returns (markdown, path of a file to download or None)."""
     path = _file_path(file_obj)
     if not path:
-        return "Upload an image first."
+        return "Upload an image first.", None
     problem = _upload_problem(path)
     if problem:
-        return problem
+        return problem, None
 
     try:
         pwd = password if password else None
         if method == 'DCT':
-            ok, msg, data = dct.extract_data(path, password=pwd)
+            ok, msg, payload = dct.extract_payload(path, password=pwd)
         elif method == 'RDH':
-            ok, msg, data = rdh.extract_data(path, password=pwd)
+            ok, msg, payload = rdh.extract_payload(path, password=pwd)
         else:
-            ok, msg, data = lsb.extract_data(path, password=pwd,
-                                             bits_per_channel=bits_per_channel,
-                                             scatter=scatter)
+            ok, msg, payload = lsb.extract_payload(path, password=pwd,
+                                                   bits_per_channel=bits_per_channel,
+                                                   scatter=scatter)
 
         if not ok:
             return (
@@ -479,12 +533,22 @@ def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
                 f"{msg}\n\n"
                 "Check the method, password, bits/channel and scatter setting, and whether the "
                 "image was re-saved (only DCT survives JPEG)."
-            )
+            ), None
 
         caution = f"{_badge('CAUTION', 'yellow')} {msg}\n\n" if 'WARNING' in msg else ""
-        return f"{_badge('EXTRACTED', 'green')}\n\n{caution}{_fenced(data)}"
+        head = f"{_badge('EXTRACTED', 'green')}\n\n{caution}"
+        if payload.is_file:
+            # File names come from the image: show them as code, never as markup.
+            return (f"{head}A hidden **file** was found ({len(payload.data):,} bytes). "
+                    f"Download it below. Treat it like any file from an unknown sender.\n\n"
+                    f"{_fenced(payload.filename)}"), _offer_download(payload)
+        text = payload.text
+        if len(text) > MAX_TEXT_SHOWN:
+            return (f"{head}Showing the first {MAX_TEXT_SHOWN:,} of {len(text):,} characters; "
+                    f"download the full text below.\n\n{_fenced(text[:MAX_TEXT_SHOWN])}"), _offer_download(payload)
+        return f"{head}{_fenced(text)}", None
     except Exception as e:
-        return f"{_badge('ERROR', 'red')}\n\n{str(e)}"
+        return f"{_badge('ERROR', 'red')}\n\n{str(e)}", None
 
 
 SIGNAL_LABELS = {
@@ -493,6 +557,8 @@ SIGNAL_LABELS = {
     'rs_analysis': 'RS analysis',
     'sample_pair_analysis': 'Sample pair analysis',
     'trailing_data_analysis': 'Data after end of file',
+    'tool_signature_analysis': 'Known tool signatures',
+    'dct_lattice_analysis': 'DCT lattice (2PAC DCT mode)',
     'metadata_analysis': 'Metadata markers',
     'file_size_analysis': 'File size',
     'visual_noise_analysis': 'Channel noise',
@@ -510,6 +576,14 @@ def _signal_note(key, details):
         return f"estimated rate {details['estimated_rate'] * 100:.1f}%"
     if key == 'lsb_analysis':
         return f"sequential run {details.get('sequential_payload_fraction', 0) * 100:.0f}% of image"
+    if key == 'tool_signature_analysis':
+        found = details.get('signatures') or []
+        return '; '.join(found) if found else details.get('note', '')
+    if key == 'dct_lattice_analysis':
+        if details.get('payload_blocks'):
+            return (f"about {details.get('estimated_payload_bytes', 0):,} bytes in the first "
+                    f"{details['payload_blocks']:,} blocks")
+        return details.get('note', '')
     if key == 'trailing_data_analysis':
         return f"{details.get('appended_bytes', 0):,} bytes appended"
     if key == 'metadata_analysis' and details.get('suspicious_markers'):
@@ -556,12 +630,19 @@ def detect_stego(file_obj, sensitivity):
             )
         lines.extend([
             "",
-            f"Sensitivity: **{sens}**. The verdict comes from the payload estimate, the chi-square attack "
-            "and appended-data detection. The other tests only shape the score.",
+            f"Sensitivity: **{sens}**. The verdict comes from the payload estimate, the chi-square attack, "
+            "appended data, known tool signatures and the 2PAC DCT lattice. The other tests only shape the score.",
             "",
-            "*Limits:* these detectors target LSB **replacement**. LSB **matching** (±1) and "
-            "DCT/JPEG-domain methods need machine-learning steganalysis to catch.",
+            "*Limits:* the statistical tests target LSB **replacement**. Signatures identify 2PAC payloads "
+            "hidden without a password, 2PAC DCT and reversible images, and readable text left by naive "
+            "LSB tools. LSB **matching** (±1) with a password, and JPEG-domain tools such as F5 or "
+            "J-UNIWARD, need machine-learning steganalysis trained on a photo corpus, which this tool "
+            "does not include.",
         ])
+        preview = (details.get('tool_signature_analysis', {}).get('details') or {}).get('lsb_text_preview')
+        if preview:
+            # Recovered from the image, so untrusted: keep it inside a code block.
+            lines.extend(["", "**Text recovered from the lowest bit plane:**", "", _fenced(preview)])
 
         ela_img = None
         if path.lower().endswith(('.jpg', '.jpeg', '.jfif')):
@@ -761,11 +842,11 @@ Modified:   G = 88   →  01011000
 
 One photo ≈ one novel. A 4K phone photo ≈ twelve novels.
 
-Add a password and the message is encrypted with **AES-256-GCM** (key stretched with Argon2id) before hiding, so a wrong password is detected rather than producing garbage. **2PAC** also offers:
+Add a password and the payload is encrypted with **AES-256-GCM** (key stretched with Argon2id) before hiding. Everything is encrypted, including the length, and there is no marker, so without the password the hidden bits cannot be told from noise; a wrong password is detected rather than producing garbage. Text or **any file** can be hidden, and it is compressed first when that helps. **2PAC** also offers:
 
 - **LSB matching:** nudges pixels ±1 instead of overwriting bits, which defeats the statistical tests in RAT Finder.
 - **DCT mode:** hides data in JPEG-style frequency coefficients, so it survives a JPEG re-save.
-- **Pixel scattering:** password-driven bit order.
+- **Pixel scattering:** spreads the bits over the whole image in an order derived from the password and a per-image random salt.
 - **Reversible data hiding:** the original image is restored exactly (CLI).
 """
 
@@ -904,7 +985,8 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                         "*LSB* writes the last bit(s) of each pixel. *LSB matching* nudges pixels ±1 "
                         "instead, which RAT Finder's statistical tests can't see (1 bit/channel). "
                         "*DCT* stores far less but survives JPEG re-compression at quality ~95. "
-                        "Passwords use AES-256-GCM."
+                        "With a password the payload is AES-256-GCM encrypted and carries no marker; "
+                        "without one, anyone who knows 2PAC can find and read it."
                     )
                     with gr.Row():
                         with gr.Column(scale=1):
@@ -913,9 +995,13 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                 gr.Button("Load clean sample").click(fn=sample_clean_image, outputs=[hide_in])
                                 gr.Button("Load visual-damage sample").click(fn=sample_damaged_image, outputs=[hide_in])
                             hide_text = gr.Textbox(label="Text to hide", lines=5, placeholder="Type your secret message")
-                            hide_pass = gr.Textbox(label="Password", type="password", placeholder="optional")
+                            hide_file = gr.File(label="...or a file to hide (used instead of the text)",
+                                                type="filepath")
+                            hide_pass = gr.Textbox(
+                                label="Password", type="password",
+                                placeholder="recommended: without one, anyone can find and read it")
                             hide_bits = gr.Slider(1, 4, value=1, step=1, label="Bits/channel (LSB only)")
-                            hide_scatter = gr.Checkbox(value=False, label="Scatter bits (password-seeded order)")
+                            hide_scatter = gr.Checkbox(value=False, label="Scatter bits (secret order only with a password)")
                             hide_btn = gr.Button("Embed", variant="primary")
                         with gr.Column(scale=1):
                             with gr.Row():
@@ -923,14 +1009,16 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                 hide_out_img = gr.Image(label="Stego output (download as PNG)", height=220, format="png", interactive=False)
                             hide_out_text = gr.Markdown()
 
-                    def _hide_router(method_name, image, text, password, bits, scatter):
+                    def _hide_router(method_name, image, text, password, bits, scatter, file_obj):
                         if method_name.startswith('DCT'):
-                            return hide_dct(image, text, password)
+                            return hide_dct(image, text, password, file_obj=file_obj)
                         return hide_lsb(image, text, password, bits, scatter=scatter,
-                                        matching=method_name.startswith('LSB matching'))
+                                        matching=method_name.startswith('LSB matching'),
+                                        file_obj=file_obj)
 
                     hide_btn.click(fn=_hide_router,
-                                   inputs=[method, hide_in, hide_text, hide_pass, hide_bits, hide_scatter],
+                                   inputs=[method, hide_in, hide_text, hide_pass, hide_bits, hide_scatter,
+                                           hide_file],
                                    outputs=[hide_orig, hide_out_img, hide_out_text])
                     gr.Markdown("**The two images above should look identical - that's the point.** Keep LSB output as PNG: JPEG destroys LSB data.")
 
@@ -948,8 +1036,9 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                             ext_btn = gr.Button("Extract", variant="primary")
                         with gr.Column(scale=1):
                             ext_out = gr.Markdown()
+                            ext_file = gr.File(label="Extracted file", interactive=False)
                     ext_btn.click(fn=extract_data, inputs=[ext_in, ext_pass, ext_bits, ext_method, ext_scatter],
-                                  outputs=[ext_out])
+                                  outputs=[ext_out, ext_file])
 
                 with gr.Tab("Bit Layers"):
                     gr.Markdown(
@@ -1044,7 +1133,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                         stego_password = gr.Textbox(label="--password", type="password", placeholder="optional")
                         stego_dct = gr.Checkbox(label="--dct  (use DCT mode)")
                         stego_bits = gr.Dropdown([1, 2, 3, 4], value=1, label="--bits (LSB bits/channel)")
-                        stego_scatter = gr.Checkbox(label="--scatter  (password-seeded pixel order, LSB)")
+                        stego_scatter = gr.Checkbox(label="--scatter  (spread bits over the whole image, LSB)")
                         stego_matching = gr.Checkbox(label="--matching  (LSB matching, hide only)")
                 stego_cmd_out = gr.Code(label="Generated command", language="shell", interactive=False)
                 for c in [stego_sub, stego_image, stego_data, stego_output, stego_password, stego_dct,

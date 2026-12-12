@@ -69,11 +69,15 @@ class RdhEmbedder:
     def embed_data(
         self,
         image_path: str,
-        data: str,
+        data: sp.PayloadLike,
         output_path: str,
         password: Optional[str] = None,
     ) -> Tuple[bool, str, dict]:
-        """Embed *data* into the image at *image_path* using RDH.
+        """Embed *data* (text or a ``stego_payload.Payload``) using RDH.
+
+        RDH is reversible, not covert: the PNG carries ``rdh_peak`` /
+        ``rdh_zero`` text chunks that extraction needs, and those mark the
+        file as an RDH image even when the payload itself is encrypted.
 
         Returns ``(success, message, stats_dict)``.
         """
@@ -94,6 +98,7 @@ class RdhEmbedder:
             capacity = max(0, (peak_count - self._HEADER_BITS) // 8)
 
             # --- prepare payload ---------------------------------------
+            data = sp.as_payload(data)
             needed = sp.encoded_size(data, password)
             if needed > capacity:
                 return (
@@ -102,10 +107,9 @@ class RdhEmbedder:
                     f"Provided: {needed} bytes",
                     {},
                 )
-            framed, data_length, is_encrypted = sp.build_payload(
-                self.MAGIC_NUMBER, data, password
-            )
-            bit_string = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
+            framed = sp.build(self.MAGIC_NUMBER, data, password)
+            data_length, is_encrypted = framed.size, framed.encrypted
+            bit_string = np.unpackbits(np.frombuffer(framed.stream, dtype=np.uint8))
 
             # --- histogram shift + embedding ---------------------------
             self._shift_histogram(green, peak, zero)
@@ -137,68 +141,72 @@ class RdhEmbedder:
         except Exception as exc:
             return False, f"Error embedding data: {exc}", {}
 
+    def extract_payload(
+        self,
+        image_path: str,
+        password: Optional[str] = None,
+        restore_path: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[sp.Payload]]:
+        """Extract the hidden text or file from an RDH stego image.
+
+        If *restore_path* is given the perfectly restored image is also
+        written there (the key reversibility guarantee of RDH). Restoring
+        needs only the image, not the password.
+
+        Returns ``(success, message, payload)``.
+        """
+        try:
+            img = Image.open(image_path)
+
+            # Read side-information from PNG metadata (untrusted: validate)
+            try:
+                peak = int(img.text['rdh_peak'])
+                zero = int(img.text['rdh_zero'])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return False, "No RDH data found (missing metadata)", None
+            if not (0 <= peak <= 255 and 0 <= zero <= 255) or peak == zero:
+                return False, "No RDH data found (invalid metadata)", None
+
+            img_array = np.array(img, dtype=np.uint8)
+            if img_array.ndim != 3 or img_array.shape[2] < 3:
+                return False, "No RDH data found (not an RGB image)", None
+            green = img_array[:, :, 1].copy()
+
+            gap = peak + 1 if zero > peak else peak - 1
+            slots = int(np.count_nonzero((green == peak) | (green == gap)))
+
+            def read(n_bytes):
+                bits = self._extract_bits(green, peak, zero, n_bytes * 8)
+                return np.packbits(bits).tobytes()
+
+            try:
+                payload, flag = sp.read_stream(read, slots // 8, self.MAGIC_NUMBER, password)
+                result = (True, sp.success_message(payload, flag), payload)
+            except sp.PayloadError as exc:
+                result = (False, str(exc), None)
+
+            # --- reverse histogram shift (restore image) ----------------
+            # The shift is undone from peak/zero alone, so this works even
+            # when the payload cannot be read (e.g. no password).
+            if restore_path:
+                self._reverse_shift(green, peak, zero)
+                img_array[:, :, 1] = green
+                Image.fromarray(img_array, img.mode).save(restore_path, 'PNG')
+
+            return result
+
+        except Exception as exc:
+            return False, f"Error extracting data: {exc}", None
+
     def extract_data(
         self,
         image_path: str,
         password: Optional[str] = None,
         restore_path: Optional[str] = None,
     ) -> Tuple[bool, str, str]:
-        """Extract hidden data from an RDH stego image.
-
-        If *restore_path* is given the perfectly restored image is also
-        written there (the key reversibility guarantee of RDH).
-
-        Returns ``(success, message, extracted_data)``.
-        """
-        try:
-            img = Image.open(image_path)
-
-            # Read side-information from PNG metadata
-            try:
-                peak = int(img.text['rdh_peak'])
-                zero = int(img.text['rdh_zero'])
-            except (KeyError, TypeError, ValueError):
-                return False, "No RDH data found (missing metadata)", ""
-
-            img_array = np.array(img, dtype=np.uint8)
-            green = img_array[:, :, 1].copy()
-
-            # --- extract bits ------------------------------------------
-            bits = self._extract_bits(green, peak, zero, self._HEADER_BITS)
-            if len(bits) < self._HEADER_BITS:
-                return False, "Not enough peak pixels to read header", ""
-            try:
-                flag, data_length, checksum = sp.parse_header(
-                    np.packbits(bits).tobytes(), self.MAGIC_NUMBER
-                )
-            except sp.PayloadError as exc:
-                return False, str(exc), ""
-
-            total_bits = (self._HEADER_BYTES + data_length) * 8
-            bits = self._extract_bits(green, peak, zero, total_bits)
-            if len(bits) < total_bits:
-                return False, "No hidden data found (invalid length in header)", ""
-            data_bytes = np.packbits(bits).tobytes()[self._HEADER_BYTES:]
-
-            if hashlib.md5(data_bytes).digest()[:8] != checksum:
-                return False, "Data corruption detected (checksum mismatch)", ""
-
-            # --- reverse histogram shift (restore image) ----------------
-            # Restoration needs only an intact payload, not the password.
-            self._reverse_shift(green, peak, zero)
-            if restore_path:
-                img_array[:, :, 1] = green
-                Image.fromarray(img_array, img.mode).save(restore_path, 'PNG')
-
-            try:
-                data_str = sp.decode_body(flag, data_bytes, checksum, password)
-            except sp.PayloadError as exc:
-                return False, str(exc), ""
-
-            return True, sp.success_message(flag, data_length), data_str
-
-        except Exception as exc:
-            return False, f"Error extracting data: {exc}", ""
+        """Extract hidden text; see :meth:`extract_payload` for files."""
+        ok, msg, payload = self.extract_payload(image_path, password, restore_path)
+        return ok, msg, sp.text_of(payload)
 
     # ------------------------------------------------------------------
     # Histogram helpers

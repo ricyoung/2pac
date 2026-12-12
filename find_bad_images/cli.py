@@ -6,11 +6,13 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
+import shlex
+
 import colorama
 import humanize
 from PIL import Image
 
-from utils import setup_logging
+from twopac_utils import setup_logging
 from find_bad_images.config import VERSION, SUPPORTED_FORMATS, DEFAULT_FORMATS, REPAIRABLE_FORMATS, DEFAULT_PROGRESS_DIR, MAX_FILE_SIZE, MAX_IMAGE_PIXELS, QUOTES
 from find_bad_images.validation import check_jpeg_structure, check_png_structure, try_full_decode_check, try_external_tools, check_visual_corruption, is_valid_image
 from find_bad_images.processing import process_images, load_progress, list_saved_sessions, validate_session_id
@@ -256,7 +258,7 @@ def main(argv=None):
                 print(f"  Progress: {session['processed_count']} files processed, "
                       f"{session['bad_count']} corrupt, {session['repaired_count']} repaired")
 
-                resume_cmd = f"find_bad_images.py --resume {session['id']}"
+                resume_cmd = f"ratfinder scan {shlex.quote(session['directory'])} --resume {session['id']}"
                 if os.path.exists(session['directory']):
                     print(f"  {colorama.Fore.GREEN}Resume command: {resume_cmd}{colorama.Style.RESET_ALL}")
                 else:

@@ -14,7 +14,7 @@ import argparse
 import os
 import sys
 
-from utils import setup_logging
+from twopac_utils import setup_logging
 
 
 def cmd_detect(args):

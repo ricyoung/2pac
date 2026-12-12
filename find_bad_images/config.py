@@ -1,7 +1,7 @@
 import os
 
 try:
-    from quotes import QUOTES
+    from find_bad_images.quotes import QUOTES
 except ImportError:
     QUOTES = ["All Eyez On Your Images."]
 

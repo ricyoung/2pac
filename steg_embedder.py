@@ -39,8 +39,8 @@ class StegEmbedder:
     def calculate_capacity(self, image: Image.Image, bits_per_channel: int = 1) -> int:
         """Maximum number of payload body bytes the image can hold.
 
-        With a password, the AES-GCM envelope uses ``stego_payload.AEAD_OVERHEAD``
-        of those bytes.
+        ``stego_payload.encoded_size`` gives what a payload needs; a password
+        adds a few dozen bytes of encryption overhead.
         """
         if image.mode not in ('RGB', 'RGBA'):
             raise ValueError(f"Unsupported image mode: {image.mode}. Use RGB or RGBA.")
@@ -62,23 +62,33 @@ class StegEmbedder:
         return bytes(int(bits[i:i + 8], 2) for i in range(0, usable, 8)).decode('utf-8', errors='replace')
 
     def _encrypt_data(self, data: str, password: str) -> bytes:
-        """AES-256-GCM (Argon2id key). Output includes a 48-byte envelope."""
+        """Legacy AES-256-GCM envelope (48 bytes of overhead); see stego_payload."""
         return sp.encrypt(data.encode('utf-8'), password)
 
     def _decrypt_data(self, encrypted_data: bytes, password: str) -> str:
         return sp.decrypt(encrypted_data, password).decode('utf-8', errors='replace')
 
-    def _pixel_order(self, n: int, password: Optional[str], scatter: bool, legacy: bool = False):
-        """None for sequential order, or a password-seeded permutation when scattering.
+    @staticmethod
+    def _permutation(seed: int, n: int) -> np.ndarray:
+        return np.random.default_rng(seed).permutation(n)
+
+    def _pixel_order(self, n: int, password: Optional[str], scatter: bool, legacy: bool = True):
+        """Order for the open format: None (sequential), or the legacy scatter order.
 
         Sequential order is a plain slice (see ``_first``): building an index
         array for every pixel cost gigabytes on large images, which a small,
-        highly compressible upload could trigger.
+        highly compressible upload could trigger. The legacy scatter order
+        depends only on the password (or, with none, on nothing). Keyed
+        payloads do not use it; their order comes from a per-image salt.
         """
         if not scatter:
             return None
-        seed = sp.legacy_scatter_seed(password) if legacy else sp.scatter_seed(password)
-        return np.random.default_rng(seed).permutation(n)
+        return self._permutation(sp.legacy_scatter_seed(password), n)
+
+    @staticmethod
+    def _salt_values(k: int) -> int:
+        """Channel values the 16-byte salt of a keyed payload occupies."""
+        return -(-sp.KEYED_SALT * 8 // k)
 
     # ------------------------------------------------------------------
     # Bit I/O (vectorised)
@@ -130,7 +140,7 @@ class StegEmbedder:
     def embed_data(
         self,
         image_path: str,
-        data: str,
+        data: sp.PayloadLike,
         output_path: str,
         password: Optional[str] = None,
         bits_per_channel: int = 1,
@@ -140,58 +150,177 @@ class StegEmbedder:
         """Hide ``data`` in the image and write a PNG to ``output_path``.
 
         Args:
-            password: encrypt with AES-256-GCM (and seed the scatter order)
+            data: text, or a ``stego_payload.Payload`` (e.g. ``Payload.from_file``)
+            password: encrypt with AES-256-GCM. The payload then carries no
+                marker and its length is encrypted, so it cannot be recognised
+                without the password. The password also seeds the scatter order.
             bits_per_channel: 1-4 low bits per channel
-            scatter: spread bits over a password-seeded pixel permutation
+            scatter: spread bits over a pseudo-random pixel order. Secret only
+                with a password; without one the order is public.
             matching: use LSB matching (±1) instead of replacement; 1 bit only
 
         Returns ``(success, message, stats)``.
         """
         try:
-            if not 1 <= bits_per_channel <= 4:
+            k = bits_per_channel
+            if not 1 <= k <= 4:
                 return False, "bits_per_channel must be between 1 and 4", {}
-            if matching and bits_per_channel != 1:
+            if matching and k != 1:
                 return False, "LSB matching is only supported with 1 bit per channel", {}
 
             with Image.open(image_path) as src:
                 img = src if src.mode in ('RGB', 'RGBA') else src.convert('RGB')
                 img.load()
 
-            capacity = self.calculate_capacity(img, bits_per_channel)
+            payload = sp.as_payload(data)
+            capacity = self.calculate_capacity(img, k)
             if capacity <= 0:
                 return False, ("Image too small: it cannot even hold the "
                                f"{sp.HEADER_BYTES}-byte header"), {}
-            needed = sp.encoded_size(data, password)
+            needed = sp.encoded_size(payload, password)
             if needed > capacity:
-                extra = f" (includes {sp.AEAD_OVERHEAD}-byte encryption envelope)" if password else ""
+                extra = " (includes the encryption overhead)" if password else ""
                 return False, f"Data too large! Maximum: {capacity} bytes, Provided: {needed} bytes{extra}", {}
 
-            framed, body_len, encrypted = sp.build_payload(self.MAGIC_NUMBER, data, password)
-            bits = np.unpackbits(np.frombuffer(framed, dtype=np.uint8))
-
+            framed = sp.build(self.MAGIC_NUMBER, payload, password)
             img_array = np.array(img, dtype=np.uint8)
             flat = img_array.reshape(-1)
-            order = self._pixel_order(flat.size, password, scatter)
-            self._write_bits(flat, order, bits, bits_per_channel, matching)
+
+            def bits_of(blob):
+                return np.unpackbits(np.frombuffer(blob, dtype=np.uint8))
+
+            if framed.seed is None:
+                order = self._pixel_order(flat.size, None, scatter)
+                self._write_bits(flat, order, bits_of(framed.head), k, matching)
+            else:
+                # Keyed: the salt goes first in plain order; the rest follows
+                # it, scattered (if asked) by a seed unique to this image.
+                s0 = self._salt_values(k)
+                rest = flat[s0:]
+                if -(-len(framed.tail) * 8 // k) > rest.size:
+                    return False, f"Data too large! Maximum: {capacity} bytes, Provided: {needed} bytes", {}
+                self._write_bits(flat[:s0], None, bits_of(framed.head), k, matching)
+                order = self._permutation(framed.seed, rest.size) if scatter else None
+                self._write_bits(rest, order, bits_of(framed.tail), k, matching)
 
             Image.fromarray(img_array, img.mode).save(output_path, 'PNG')
 
-            self.last_used = body_len
+            self.last_used = framed.size
             stats = {
-                'data_size': body_len,
+                'data_size': framed.size,
                 'capacity': capacity,
-                'utilization': f"{(body_len / capacity * 100):.1f}%" if capacity else "0.0%",
-                'encrypted': encrypted,
-                'encryption': 'AES-256-GCM (Argon2id)' if encrypted else 'none',
-                'bits_per_channel': bits_per_channel,
+                'utilization': f"{(framed.size / capacity * 100):.1f}%" if capacity else "0.0%",
+                'encrypted': framed.encrypted,
+                'encryption': 'AES-256-GCM (Argon2id)' if framed.encrypted else 'none',
+                'kind': 'file' if payload.is_file else 'text',
+                'bits_per_channel': k,
                 'scatter': scatter,
                 'matching': matching,
                 'image_size': f"{img.width}x{img.height}",
             }
-            return True, f"Successfully embedded {body_len} bytes", stats
+            return True, f"Successfully embedded {framed.size} bytes", stats
 
         except Exception as e:
             return False, f"Error embedding data: {str(e)}", {}
+
+    def extract_payload(
+        self,
+        image_path: str,
+        password: Optional[str] = None,
+        bits_per_channel: int = 1,
+        scatter: bool = False,
+    ) -> Tuple[bool, str, Optional[sp.Payload]]:
+        """Extract the hidden text or file. Returns ``(success, message, payload)``."""
+        try:
+            with Image.open(image_path) as img:
+                flat = np.array(img, dtype=np.uint8).reshape(-1)
+
+            k = bits_per_channel
+            if not 1 <= k <= 4:
+                return False, "bits_per_channel must be between 1 and 4", None
+
+            def read_bytes(values, order, n_bytes):
+                return np.packbits(self._read_bits(values, order, n_bytes * 8, k)).tobytes()
+
+            # 1. Keyed format (needs the password; has no marker).
+            s0 = self._salt_values(k)
+            rest = flat[s0:]
+            if password and rest.size * k >= sp.KEYED_HEADER * 8:
+                salt = read_bytes(flat[:s0], None, sp.KEYED_SALT)
+                key, seed = sp.keyed_derive(password, salt)
+                order = self._permutation(seed, rest.size) if scatter else None
+                try:
+                    length = sp.keyed_open_header(
+                        self.MAGIC_NUMBER, key, read_bytes(rest, order, sp.KEYED_HEADER))
+                except sp.PayloadError:
+                    pass
+                else:
+                    total = sp.KEYED_HEADER + length
+                    if total * 8 > rest.size * k:
+                        return False, "Hidden data is damaged (length exceeds the image)", None
+                    body = read_bytes(rest, order, total)[sp.KEYED_HEADER:]
+                    try:
+                        payload = sp.unpack(sp.keyed_open_body(self.MAGIC_NUMBER, key, body))
+                    except sp.PayloadError as e:
+                        return False, str(e), None
+                    return True, sp.success_message(payload), payload
+                del order
+
+            # 2. Open format, and images from older versions.
+            if flat.size * k < sp.HEADER_BITS:
+                return False, "No hidden data found (image too small)", None
+            order = self._pixel_order(flat.size, password, scatter)
+            try:
+                flag, length, checksum = sp.parse_header(
+                    read_bytes(flat, order, sp.HEADER_BYTES), self.MAGIC_NUMBER)
+            except sp.PayloadError:
+                return False, sp.not_found_message(password), None
+            total = sp.HEADER_BYTES + length
+            if total * 8 > flat.size * k:
+                return False, "No hidden data found (invalid length in header)", None
+            body = read_bytes(flat, order, total)[sp.HEADER_BYTES:]
+            try:
+                payload = sp.decode_open(flag, body, checksum, password)
+            except sp.PayloadError as e:
+                return False, str(e), None
+            return True, sp.success_message(payload, flag), payload
+
+        except Exception as e:
+            return False, f"Error extracting data: {str(e)}", None
+
+    def wipe_open_payload(
+        self,
+        image_path: str,
+        output_path: str,
+        password: Optional[str] = None,
+        bits_per_channel: int = 1,
+        scatter: bool = False,
+    ) -> bool:
+        """Overwrite an open-format (or legacy) payload with random bits.
+
+        Used when upgrading an old image: without this, the old payload, or
+        part of it, would stay readable next to the new one. Returns False
+        if no such payload is found. ``password`` only selects the legacy
+        scatter order.
+        """
+        with Image.open(image_path) as src:
+            img = src if src.mode in ('RGB', 'RGBA') else src.convert('RGB')
+            img_array = np.array(img, dtype=np.uint8)
+        flat = img_array.reshape(-1)
+        k = bits_per_channel
+        if flat.size * k < sp.HEADER_BITS:
+            return False
+        order = self._pixel_order(flat.size, password, scatter)
+        header = np.packbits(self._read_bits(flat, order, sp.HEADER_BITS, k)).tobytes()
+        try:
+            _, length, _ = sp.parse_header(header, self.MAGIC_NUMBER)
+        except sp.PayloadError:
+            return False
+        n_bits = min((sp.HEADER_BYTES + length) * 8, flat.size * k)
+        noise = np.random.default_rng().integers(0, 2, n_bits, dtype=np.uint8)
+        self._write_bits(flat, order, noise, k, matching=False)
+        Image.fromarray(img_array, img.mode).save(output_path, 'PNG')
+        return True
 
     def extract_data(
         self,
@@ -200,53 +329,13 @@ class StegEmbedder:
         bits_per_channel: int = 1,
         scatter: bool = False,
     ) -> Tuple[bool, str, str]:
-        """Extract hidden text. Returns ``(success, message, data)``."""
-        try:
-            with Image.open(image_path) as img:
-                flat = np.array(img, dtype=np.uint8).reshape(-1)
+        """Extract hidden text. Returns ``(success, message, text)``.
 
-            k = bits_per_channel
-            if not 1 <= k <= 4:
-                return False, "bits_per_channel must be between 1 and 4", ""
-            if flat.size * k < sp.HEADER_BITS:
-                return False, "No hidden data found (image too small)", ""
-
-            # Scattered images may use the current (Argon2id) seed or the
-            # legacy SHA-256 seed; try both.
-            if scatter and password:
-                orders = [lambda: self._pixel_order(flat.size, password, True),
-                          lambda: self._pixel_order(flat.size, password, True, legacy=True)]
-            else:
-                orders = [lambda: self._pixel_order(flat.size, password, scatter)]
-
-            last_error = "No hidden data found (invalid magic number)"
-            for make_order in orders:
-                order = make_order()
-                header = np.packbits(self._read_bits(flat, order, sp.HEADER_BITS, k)).tobytes()
-                try:
-                    flag, length, checksum = sp.parse_header(header, self.MAGIC_NUMBER)
-                except sp.PayloadError as e:
-                    last_error = str(e)
-                    continue
-
-                total_bits = (sp.HEADER_BYTES + length) * 8
-                if total_bits > flat.size * k:
-                    return False, "No hidden data found (invalid length in header)", ""
-
-                payload = np.packbits(self._read_bits(flat, order, total_bits, k)).tobytes()
-                body = payload[sp.HEADER_BYTES:]
-                try:
-                    text = sp.decode_body(flag, body, checksum, password)
-                except sp.PayloadError as e:
-                    return False, str(e), ""
-                return True, sp.success_message(flag, length), text
-
-            if scatter:
-                last_error += " — check the password and scatter setting"
-            return False, last_error, ""
-
-        except Exception as e:
-            return False, f"Error extracting data: {str(e)}", ""
+        A hidden *file* is reported in the message with empty text; use
+        :meth:`extract_payload` to get its bytes.
+        """
+        ok, msg, payload = self.extract_payload(image_path, password, bits_per_channel, scatter)
+        return ok, msg, sp.text_of(payload)
 
 
 def main():

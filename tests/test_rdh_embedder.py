@@ -184,7 +184,7 @@ class TestEmbedExtract:
 
         success, msg, _ = embedder.extract_data(temp_output_path)
         assert not success
-        assert "encrypted" in msg.lower()
+        assert "no hidden data" in msg.lower() and "password" in msg.lower()
 
     def test_no_data_in_image(self, embedder, temp_png_path):
         success, msg, _ = embedder.extract_data(temp_png_path)

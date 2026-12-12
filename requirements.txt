@@ -1,11 +1,13 @@
-Pillow>=10.0
-numpy>=1.26
-scipy>=1.11
-cryptography>=44.0   # AES-256-GCM + Argon2id for password-protected payloads
-tqdm
-humanize
-colorama
-matplotlib
-gradio>=6.0.0
-pytest
-urllib3
+# Runtime dependencies, pinned to the versions CI tests (Python 3.11 and 3.13).
+# The Hugging Face Space installs this file. Dependabot proposes updates.
+# Keep gradio equal to sdk_version in README.md (tests/test_packaging.py checks).
+Pillow==13.0.0
+numpy==2.4.6
+scipy==1.17.1
+cryptography==51.0.1   # AES-256-GCM + Argon2id for password-protected payloads
+tqdm==4.70.1
+humanize==4.17.0
+colorama==0.4.6
+matplotlib==3.11.2
+gradio==6.33.0
+# Optional: pip install pillow-heif   (lets the scanner check HEIC/HEIF files)

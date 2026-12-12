@@ -368,9 +368,11 @@ def camera_like_cover(tmp_path_factory):
 def _embed_fraction(cover, out, fraction, **kwargs):
     emb = StegEmbedder()
     cap = emb.calculate_capacity(Image.open(cover))
-    # Encrypted payload = random bits, like real hidden data
-    text = 'a' * (int(cap * fraction) - 48)
-    ok, msg, _ = emb.embed_data(cover, text, out, password='bench', **kwargs)
+    # Encrypted, incompressible payload = random bits, like real hidden data
+    import os
+    import stego_payload
+    blob = stego_payload.Payload(stego_payload.KIND_FILE, os.urandom(int(cap * fraction) - 48), 'x.bin')
+    ok, msg, _ = emb.embed_data(cover, blob, out, password='bench', **kwargs)
     assert ok, msg
     return out
 

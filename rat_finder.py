@@ -22,7 +22,7 @@ from scipy import stats
 from scipy.ndimage import convolve
 import colorama
 from tqdm import tqdm
-from utils import setup_logging
+from twopac_utils import setup_logging
 
 # Initialize colorama
 colorama.init()
@@ -819,8 +819,263 @@ def check_sample_pair_analysis(image_path, sensitivity='medium'):
         return False, 0, {"error": str(e)}
 
 
+# ---------------------------------------------------------------------------
+# Known-tool signatures
+# ---------------------------------------------------------------------------
+# The statistical tests above estimate *whether* LSBs were replaced. These
+# look for the fixed structures that specific tools leave behind, which is a
+# yes/no question with a negligible false-positive rate.
+
+# Scatter-order probe: building the public (no-password) order needs one
+# index per channel value, so it is skipped above this many values.
+MAX_SCATTER_PROBE_VALUES = 8_000_000
+LSB_TEXT_MIN_RUN = 20       # printable bytes in a row (chance: ~0.37^20)
+LSB_TEXT_MIN_DISTINCT = 8   # rules out periodic bit patterns in flat areas
+_PAYLOAD_KINDS = {0: 'unencrypted text', 1: 'text behind the legacy XOR "encryption"',
+                  2: 'AES-GCM encrypted payload with a visible marker (pre-release format)',
+                  3: 'unencrypted file or compressed text'}
+
+
+def _printable_run(data):
+    """Length of the leading run of printable ASCII (tab/CR/LF allowed)."""
+    n = 0
+    for byte in data:
+        if 32 <= byte < 127 or byte in (9, 10, 13):
+            n += 1
+        else:
+            break
+    return n
+
+
+def _lsb_plane_text(rgb):
+    """Readable text at the start of the LSB plane, as naive LSB tools write it.
+
+    ``rgb`` is (rows, width, channels). Tries the usual channel orders and
+    both bit orders. Returns (description, preview) or None.
+    """
+    n_ch = rgb.shape[2]
+    flat = rgb.reshape(-1, n_ch)
+    layouts = {'RGB': [0, 1, 2], 'BGR': [2, 1, 0], 'R': [0], 'G': [1], 'B': [2]}
+    if n_ch == 4:
+        layouts.update({'RGBA': [0, 1, 2, 3], 'A': [3]})
+    best = None
+    for name, chans in layouts.items():
+        bits = (flat[:, chans] & 1).reshape(-1)[:1024]
+        bits = bits[:bits.size - bits.size % 8]
+        for order in ('big', 'little'):
+            data = np.packbits(bits, bitorder=order).tobytes()
+            run = _printable_run(data)
+            text = data[:run].decode('ascii')
+            if run >= LSB_TEXT_MIN_RUN and len(set(text)) >= LSB_TEXT_MIN_DISTINCT:
+                pass
+            elif not _length_prefixed(text, run == len(data)):
+                continue
+            if best is None or run > best[0]:
+                bit_order = 'most' if order == 'big' else 'least'
+                best = (run, f"readable text in the lowest bit of {name} ({bit_order} significant bit first)",
+                        ' '.join(text[:120].split()))
+    return (best[1], best[2]) if best else None
+
+
+def _length_prefixed(text, ran_to_end):
+    """``"<length>:<text>"``, the layout the Stegano library and its imitators use."""
+    head, sep, body = text.partition(':')
+    if not sep or not head.isdigit() or len(head) > 7 or not int(head):
+        return False
+    declared = int(head)
+    # Either the whole declared message is printable, or we ran out of
+    # bytes we read while it still was.
+    return len(body) >= min(declared, 8) and (len(body) >= declared or ran_to_end)
+
+
+def _open_header(read_bytes, magic):
+    """Parse a 2PAC open-format header; returns a description or None."""
+    import stego_payload as sp
+    try:
+        flag, length, _ = sp.parse_header(read_bytes(sp.HEADER_BYTES), magic)
+    except sp.PayloadError:
+        return None
+    kind = _PAYLOAD_KINDS.get(flag, f'unknown payload type {flag}')
+    return f"{kind}, {length:,} bytes"
+
+
+def check_tool_signatures(image_path):
+    """Look for the fixed marks specific steganography tools leave.
+
+    * 2PAC payloads hidden **without a password** (and all payloads from
+      older 2PAC versions): the ``2PAC`` / ``DPAC`` marker, for 1-4 bits per
+      channel, in sequential order and in the public scatter order.
+    * 2PAC reversible (RDH) images: the ``rdh_peak`` / ``rdh_zero`` chunks.
+    * Naive LSB tools: readable text at the start of the lowest bit plane.
+
+    A 2PAC payload hidden with a password has no marker and is not found
+    here; see ``check_dct_lattice`` and the statistical tests.
+    """
+    try:
+        found = []
+        preview = None
+        with Image.open(image_path) as img:
+            info = dict(getattr(img, 'info', {}) or {})
+            mode = img.mode
+            width, height = img.size
+
+            if 'rdh_peak' in info and 'rdh_zero' in info:
+                found.append("2PAC reversible data hiding: 'rdh_peak'/'rdh_zero' PNG chunks "
+                             "(the original image can be restored with '2pac extract --method rdh')")
+
+            # First rows, in the file's own channel layout (what 2PAC writes to).
+            rows = min(height, max(1, -(-2048 // max(1, width))))
+            native = np.asarray(img.crop((0, 0, width, rows)))
+            head = native if mode in ('RGB', 'RGBA') else np.asarray(
+                img.crop((0, 0, width, rows)).convert('RGB'))
+
+            full = None
+            n_values = width * height * len(mode)
+            if mode in ('RGB', 'RGBA') and n_values <= MAX_SCATTER_PROBE_VALUES:
+                full = np.asarray(img).reshape(-1)
+
+            dct_rows = None
+            if width >= 8 and height >= 8:
+                # Enough block rows for the header (3 bits per 8x8 block).
+                need = -(-17 * 8 // (3 * (width // 8)))
+                if need * 8 <= height:
+                    dct_rows = np.asarray(img.crop((0, 0, width, need * 8)).convert('RGB'))
+
+        try:
+            import stego_payload as sp
+            from steg_embedder import StegEmbedder
+            lsb = StegEmbedder()
+        except ImportError:                      # rat_finder used on its own
+            sp = lsb = None
+
+        if lsb is not None and mode in ('RGB', 'RGBA'):
+            flat = native.reshape(-1)
+            scatter_order = None
+            for k in (1, 2, 3, 4):
+                def read(n, values=flat, order=None, k=k):
+                    if values.size * k < n * 8:
+                        return b''
+                    return np.packbits(lsb._read_bits(values, order, n * 8, k)).tobytes()
+                what = _open_header(read, lsb.MAGIC_NUMBER)
+                if what:
+                    found.append(f"2PAC LSB payload, {k} bit(s)/channel: {what}")
+                if full is not None:
+                    if scatter_order is None:
+                        scatter_order = lsb._pixel_order(full.size, None, True)[:sp.HEADER_BYTES * 8]
+                    what = _open_header(lambda n: read(n, full, scatter_order), lsb.MAGIC_NUMBER)
+                    if what:
+                        found.append(f"2PAC LSB payload, {k} bit(s)/channel, scattered without a password: {what}")
+
+        if dct_rows is not None and sp is not None:
+            import dct_steg
+            by, bx = dct_rows.shape[0] // 8, dct_rows.shape[1] // 8
+            bits = dct_steg._bits_from_coeffs(dct_steg._read_coeffs(dct_rows, by, bx)).reshape(-1)
+            what = _open_header(lambda n: np.packbits(bits[:n * 8]).tobytes() if bits.size >= n * 8 else b'',
+                                dct_steg.MAGIC_NUMBER)
+            if what:
+                found.append(f"2PAC DCT payload: {what}")
+
+        text = _lsb_plane_text(head)
+        if text:
+            found.append(text[0])
+            preview = text[1]
+
+        details = {'signatures': found}
+        if preview:
+            details['lsb_text_preview'] = preview
+        if full is None and mode in ('RGB', 'RGBA') and n_values > MAX_SCATTER_PROBE_VALUES:
+            details['note'] = 'scatter-order probe skipped (image too large)'
+        return bool(found), 99.0 if found else 0.0, details
+    except Exception as e:
+        logging.debug(f"Error checking tool signatures in {image_path}: {str(e)}")
+        return False, 0, {"error": str(e)}
+
+
+# 2PAC's DCT mode moves three luminance coefficients per 8x8 block onto a
+# lattice (multiples of 12). Encrypting the payload hides what the bits say,
+# not that the coefficients sit on the lattice.
+DCT_LATTICE_TOLERANCE = 1.0     # "on the lattice": within this of a multiple of 12
+DCT_LATTICE_MAX_OFF = 0.35      # share of coefficients allowed outside it
+DCT_LATTICE_MAX_FAR = 0.02      # share allowed beyond the embedder's own margin (3.0)
+DCT_LATTICE_MIN_COEFFS = 16     # non-zero coefficients needed per position
+DCT_LATTICE_ONES_RANGE = (0.35, 0.65)
+
+
+def check_dct_lattice(image_path):
+    """Detect 2PAC DCT-mode payloads, with or without a password.
+
+    Photos have no reason to keep these coefficients on multiples of 12, so
+    a run of blocks from the top of the image where nearly all non-zero ones
+    do is the embedder's footprint. Two things keep ordinary JPEGs out:
+
+    * each of the three coefficient positions must pass by itself. A JPEG
+      quantised with step 11-13 at one position has other steps at the
+      others (standard tables never give 12 at all three);
+    * the bits read back must look like data (about half ones). A smooth
+      JPEG that did use step 12 everywhere would give mostly zeros.
+
+    Measured on 4,550 clean JPEGs (10 photos x quality 10-100, also
+    re-saved at 85-98): no false positives. Detection holds for PNG output
+    and usually survives a JPEG re-save; it is not a general JPEG-domain
+    steganalyser (F5, J-UNIWARD etc. leave no such lattice).
+    """
+    try:
+        import dct_steg
+    except ImportError:
+        return False, 0, {"error": "dct_steg module not available"}
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            rows = min(height, max(8, MAX_ANALYSIS_PIXELS // max(1, width)))
+            rows -= rows % 8
+            if width < 8 or rows < 8:
+                return False, 0, {"error": "image too small"}
+            # Rows only: the payload runs block by block across the full width.
+            rgb = np.asarray(img.crop((0, 0, width, rows)).convert('RGB'))
+
+        half = dct_steg._HALF
+        by, bx = rgb.shape[0] // 8, rgb.shape[1] // 8
+        coeffs = dct_steg._read_coeffs(rgb, by, bx)
+        index = np.round(coeffs / half)
+        off = np.abs(coeffs - index * half)
+        nonzero = index != 0
+
+        seen = np.cumsum(nonzero, axis=0)
+        loose = np.cumsum(nonzero & (off > DCT_LATTICE_TOLERANCE), axis=0)
+        far = np.cumsum(nonzero & (off > 3.0), axis=0)
+        ok = ((seen >= DCT_LATTICE_MIN_COEFFS)
+              & (loose <= DCT_LATTICE_MAX_OFF * seen)
+              & (far <= DCT_LATTICE_MAX_FAR * seen)).all(axis=1)
+        details = {"blocks_on_lattice": 0, "blocks_examined": int(by * bx)}
+        if not ok.any():
+            return False, 0, details
+
+        # A payload is about half ones. Past its end the bits fall back to
+        # the image's own (mostly zero), so look for the longest stretch
+        # from the top that still reads like data.
+        ones = np.cumsum((index.astype(np.int64) & 1).sum(axis=1)) / (
+            coeffs.shape[1] * np.arange(1, by * bx + 1))
+        data_like = ok & (ones >= DCT_LATTICE_ONES_RANGE[0]) & (ones <= DCT_LATTICE_ONES_RANGE[1])
+        details["blocks_on_lattice"] = int(np.nonzero(ok)[0][-1]) + 1
+        if not data_like.any():
+            details["note"] = "coefficients sit on the lattice but do not look like data"
+            return False, 0, details
+
+        run = int(np.nonzero(data_like)[0][-1]) + 1
+        details.update({
+            "payload_blocks": run,
+            "ones_fraction": round(float(ones[run - 1]), 3),
+            "estimated_payload_bytes": run * coeffs.shape[1] // 8,
+        })
+        return True, 95.0, details
+    except Exception as e:
+        logging.debug(f"Error in DCT lattice check for {image_path}: {str(e)}")
+        return False, 0, {"error": str(e)}
+
+
 # Detectors whose score can on its own make an image suspicious.
-STRONG_SIGNALS = ('weighted_stego_analysis', 'lsb_analysis', 'trailing_data_analysis')
+STRONG_SIGNALS = ('weighted_stego_analysis', 'lsb_analysis', 'trailing_data_analysis',
+                  'tool_signature_analysis', 'dct_lattice_analysis')
 # Corroborating structural estimators (biased on natural images).
 STRUCTURAL_SIGNALS = ('rs_analysis', 'sample_pair_analysis')
 # Heuristics: shown to the user but only nudge the overall score.
@@ -836,7 +1091,8 @@ def analyze_image(image_path, sensitivity='medium'):
     false positives), 'low' only flags strong evidence.
 
     Verdict: suspicious when a strong detector fires at this sensitivity
-    (the WS payload estimate, the chi-square attack, or appended data).
+    (the WS payload estimate, the chi-square attack, appended data, a known
+    tool's signature, or the 2PAC DCT lattice).
     Score: the strongest signal. RS/SPA count at half weight and the older
     heuristics at 0.3, because they misfire on ordinary photos.
 
@@ -853,6 +1109,8 @@ def analyze_image(image_path, sensitivity='medium'):
             'rs_analysis': lambda: check_rs_analysis(image_path, sensitivity),
             'sample_pair_analysis': lambda: check_sample_pair_analysis(image_path, sensitivity),
             'trailing_data_analysis': lambda: check_trailing_data(image_path),
+            'tool_signature_analysis': lambda: check_tool_signatures(image_path),
+            'dct_lattice_analysis': lambda: check_dct_lattice(image_path),
             'metadata_analysis': lambda: check_metadata_anomalies(image_path),
             'file_size_analysis': lambda: check_file_size_anomalies(image_path),
             'visual_noise_analysis': lambda: check_visual_noise_anomalies(image_path),

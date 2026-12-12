@@ -280,15 +280,16 @@ class TestExtractErrors:
         success, msg, extracted = embedder.extract_data(
             temp_output_path, bits_per_channel=1
         )
+        # A protected payload has no marker: without the password it is invisible
         assert not success
-        assert "encrypted" in msg.lower()
+        assert "no hidden data" in msg.lower() and "password" in msg.lower()
 
     def test_no_data_in_image(self, embedder, temp_png_path):
         success, msg, extracted = embedder.extract_data(
             temp_png_path, bits_per_channel=1
         )
         assert not success
-        assert "magic" in msg.lower()
+        assert "no hidden data" in msg.lower()
 
 
 class TestEmbedErrors:
@@ -552,11 +553,16 @@ class TestRegressions:
 
     def test_password_capacity_accounts_for_envelope(self, embedder, temp_png_path, temp_output_path):
         cap = embedder.calculate_capacity(Image.open(temp_png_path))
-        n = cap - stego_payload.AEAD_OVERHEAD
-        assert embedder.embed_data(temp_png_path, "a" * n, temp_output_path, password="pw")[0]
-        assert not embedder.embed_data(temp_png_path, "a" * (n + 1), temp_output_path, password="pw")[0]
+        # incompressible text, so its hidden size is predictable
+        rng = np.random.default_rng(5)
+        text = ''.join(rng.choice(list('0123456789abcdef'), cap).tolist())
+        fits = [n for n in range(cap) if stego_payload.encoded_size(text[:n], "pw") <= cap]
+        n = max(fits)
+        assert stego_payload.encoded_size(text[:n + 1], "pw") > cap
+        assert embedder.embed_data(temp_png_path, text[:n], temp_output_path, password="pw")[0]
+        assert not embedder.embed_data(temp_png_path, text[:n + 1], temp_output_path, password="pw")[0]
         ok, _, out = embedder.extract_data(temp_output_path, password="pw")
-        assert ok and out == "a" * n
+        assert ok and out == text[:n]
 
     def test_ciphertext_is_salted(self, embedder):
         assert embedder._encrypt_data("same", "pw") != embedder._encrypt_data("same", "pw")
@@ -653,8 +659,10 @@ class TestSecurityHardening:
         assert emb.extract_data(out)[2] == 'Wire the money to account 12345'
 
     def test_legacy_xor_payload_is_flagged_unauthenticated(self):
-        assert 'WARNING' in stego_payload.success_message(stego_payload.FLAG_XOR_LEGACY, 5)
-        assert 'WARNING' not in stego_payload.success_message(stego_payload.FLAG_AEAD, 5)
+        text = stego_payload.Payload.from_text('hello')
+        assert 'WARNING' in stego_payload.success_message(text, stego_payload.FLAG_XOR_LEGACY)
+        assert 'WARNING' not in stego_payload.success_message(text, stego_payload.FLAG_AEAD)
+        assert 'WARNING' not in stego_payload.success_message(text)
 
     def test_sequential_order_allocates_no_index_array(self):
         # An index per pixel cost gigabytes on large (highly compressible) images.

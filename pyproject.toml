@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twopac"
+dynamic = ["version"]
+description = "2PAC hides data in images; RAT Finder detects hidden data and corrupt image files"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Richard Young" }]
+# Ranges here; requirements.txt pins the exact versions CI tests and the
+# Hugging Face Space runs.
+dependencies = [
+    "Pillow>=10.0",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "cryptography>=44.0",
+    "tqdm",
+    "humanize",
+    "colorama",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+web = ["gradio>=6.0"]       # app.py, the browser interface
+heif = ["pillow-heif"]      # lets the scanner check HEIC/HEIF files
+dev = ["pytest"]
+
+[project.scripts]
+2pac = "twopac_cli:main"
+ratfinder = "ratfinder:main"
+find-bad-images = "find_bad_images.cli:main"
+
+[project.urls]
+Repository = "https://github.com/ricyoung/2pac"
+
+[tool.setuptools]
+packages = ["find_bad_images"]
+py-modules = [
+    "twopac_cli",
+    "steg_embedder",
+    "dct_steg",
+    "rdh_embedder",
+    "stego_payload",
+    "rat_finder",
+    "ratfinder",
+    "twopac_utils",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "find_bad_images.config.VERSION" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -502,3 +502,38 @@ def test_external_tools_accepts_relative_and_dotdot_paths(tmp_path, monkeypatch)
     assert all(os.path.isabs(c[-1].removeprefix('jpeg:')) for c in calls)
     # ImageMagick must be told the decoder, not left to sniff the content
     assert [c[-1].startswith('jpeg:') for c in calls if c[0] == 'identify'] == [True]
+
+
+class TestSecurityHelpers:
+    """Path and hash helpers (previously only exercised by standalone demo scripts)."""
+
+    def test_safe_join_path_stays_inside_base(self, tmp_path):
+        base = str(tmp_path)
+        assert fbi.safe_join_path(base, 'a/b.jpg') == os.path.join(base, 'a', 'b.jpg')
+        assert fbi.safe_join_path(base, '.') == base
+        for escape in ('../outside.jpg', 'a/../../outside.jpg', '/etc/passwd',
+                       os.path.join(base + '-sibling', 'x.jpg')):
+            with pytest.raises(ValueError):
+                fbi.safe_join_path(base, escape)
+
+    def test_validate_subprocess_path(self, tmp_path):
+        good = tmp_path / 'photo one.jpg'
+        good.write_bytes(b'x')
+        assert fbi.validate_subprocess_path(str(good)) is True
+        with pytest.raises(ValueError):
+            fbi.validate_subprocess_path('relative.jpg')
+        with pytest.raises(ValueError):
+            fbi.validate_subprocess_path(str(tmp_path / 'missing.jpg'))
+        with pytest.raises(ValueError):
+            fbi.validate_subprocess_path(str(good) + '\x00.png')
+        for char in '`$&|;><()':
+            bad = tmp_path / f'a{char}b.jpg'
+            bad.write_bytes(b'x')
+            with pytest.raises(ValueError):
+                fbi.validate_subprocess_path(str(bad))
+
+    def test_file_hash_is_sha256_by_default(self, tmp_path):
+        import hashlib
+        path = tmp_path / 'f.bin'
+        path.write_bytes(b'2pac' * 50000)
+        assert fbi.calculate_file_hash(str(path)) == hashlib.sha256(b'2pac' * 50000).hexdigest()

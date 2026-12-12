@@ -103,13 +103,14 @@ class TestEmbedExtract:
     def test_no_data_in_clean_image(self, embedder, temp_png_path):
         success, msg, extracted = embedder.extract_data(temp_png_path)
         assert not success
-        assert "magic" in msg.lower()
+        assert "no hidden data" in msg.lower()
 
     def test_missing_password_for_encrypted(self, embedder, temp_png_path, temp_output_path):
         embedder.embed_data(temp_png_path, "secret", temp_output_path, password="key")
         success, msg, _ = embedder.extract_data(temp_output_path)
+        # A protected payload has no marker: without the password it is invisible
         assert not success
-        assert "encrypted" in msg.lower()
+        assert "no hidden data" in msg.lower() and "password" in msg.lower()
 
     def test_output_is_valid_png(self, embedder, temp_png_path, temp_output_path):
         embedder.embed_data(temp_png_path, "test", temp_output_path)
