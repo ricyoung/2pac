@@ -28,7 +28,7 @@ from twopac_utils import setup_logging
 colorama.init()
 
 # Version
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 def print_banner():
     """Print RAT Finder themed ASCII art banner"""

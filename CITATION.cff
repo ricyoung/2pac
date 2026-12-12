@@ -6,6 +6,7 @@ authors:
   - family-names: Young
     given-names: Richard
     affiliation: "University of Nevada, Las Vegas"
+version: "2.0.0"
 repository-code: "https://github.com/ricyoung/2pac"
 url: "https://huggingface.co/spaces/richardyoung/2pac"
 keywords:

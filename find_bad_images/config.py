@@ -26,7 +26,7 @@ REPAIRABLE_FORMATS = ['JPEG', 'PNG', 'GIF']
 
 DEFAULT_PROGRESS_DIR = os.path.expanduser("~/.bad_image_finder/progress")
 
-VERSION = "1.5.1"
+VERSION = "2.0.0"
 
 # Files larger than this are skipped (never deleted) when --security-checks is on.
 MAX_FILE_SIZE = 100 * 1024 * 1024
