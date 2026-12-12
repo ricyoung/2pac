@@ -90,7 +90,7 @@ def cmd_hide(args):
         print(f"Output: {output}")
         print(f"Stats: {stats}")
         if not password:
-            print("Note: without --password anyone who knows 2PAC can find and read this payload.")
+            print("Note: no password was given, so anyone who knows 2PAC can find and read this payload.")
     return 0 if success else 1
 
 
