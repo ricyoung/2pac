@@ -1,362 +1,258 @@
 """
-DCT-based steganography for 2PAC.
+DCT-domain steganography for 2PAC.
 
-Hides data in mid-frequency DCT coefficients by modifying coefficient
-parity with a large step to survive DCT/IDCT cross-interference.
-Much harder to detect than pixel-level LSB steganography.
+Hides bits in mid-frequency DCT coefficients of the image's *luminance*
+using quantization index modulation (QIM):
+
+* The image is split into 8x8 blocks (the same grid JPEG uses) and each
+  block's luminance gets an orthonormal 2-D DCT, which is JPEG's own DCT.
+* Three mid-frequency coefficients per block each carry one bit. A
+  coefficient is moved to the nearest point of the lattice for its bit:
+  even multiples of STEP/2 mean 0, odd multiples mean 1.
+* The change is applied equally to R, G and B. That alters luminance only
+  (0.299 + 0.587 + 0.114 = 1), so the colour planes JPEG subsamples are
+  untouched.
+* After rounding to 8-bit pixels every bit is re-read and failing blocks
+  are corrected, so extraction is exact.
+
+Because the payload lives in JPEG's coefficient grid with a wide margin,
+it survives moderate JPEG re-compression, which pixel-LSB data never does.
+The trade-off is capacity: 3 bits per 8x8 block (~1.5 KB for 1 MP).
+
+The legacy (pre-2026) DCT format never round-tripped, so no backward
+compatibility is attempted.
 """
 
-import hashlib
-import struct
-from typing import Tuple, Optional
+from typing import Optional, Tuple
 
 import numpy as np
 from PIL import Image
-from scipy.fftpack import dct, idct
+from scipy.fft import dctn, idctn
 
-
-JPEG_LUM_QUANT = np.array([
-    [16, 11, 10, 16,  24,  40,  51,  61],
-    [12, 12, 14, 19,  26,  58,  60,  55],
-    [14, 13, 16, 24,  40,  57,  69,  56],
-    [14, 17, 22, 29,  51,  87,  80,  62],
-    [18, 22, 37, 56,  68, 109, 103,  77],
-    [24, 35, 55, 64,  81, 104, 113,  92],
-    [49, 64, 78, 87, 103, 121, 120, 101],
-    [72, 92, 95, 98, 112, 100, 103,  99],
-], dtype=np.float32)
+import stego_payload as sp
 
 MAGIC_NUMBER = b'DPAC'
 HEADER_SIZE = 12
-PARITY_STEP = 3
-MAX_CORRECTIONS = 5
-SAFE_MARGIN = 4  # Coefficients with |val| < this are unstable after roundtrip
+POSITIONS = ((1, 2), (2, 1), (2, 2))
+STEP = 24.0            # QIM step in orthonormal-DCT units
+MAX_PASSES = 16
+
+_LUMA = np.array([0.299, 0.587, 0.114])
+_HALF = STEP / 2.0
 
 
+# Kept for tests / callers that used the old helpers.
 def _dct2d(block):
-    return dct(dct(block.T, type=2, norm='ortho').T, type=2, norm='ortho')
+    return dctn(block, norm='ortho')
 
 
 def _idct2d(block):
-    return idct(idct(block.T, type=2, norm='ortho').T, type=2, norm='ortho')
+    return idctn(block, norm='ortho')
+
+
+def _blocks(plane: np.ndarray, by: int, bx: int) -> np.ndarray:
+    """(H, W) -> (by, bx, 8, 8) view of the full 8x8 blocks."""
+    return plane[:by * 8, :bx * 8].reshape(by, 8, bx, 8).swapaxes(1, 2)
+
+
+def _unblock(blocks: np.ndarray) -> np.ndarray:
+    by, bx = blocks.shape[:2]
+    return blocks.swapaxes(1, 2).reshape(by * 8, bx * 8)
+
+
+def _read_coeffs(rgb: np.ndarray, by: int, bx: int) -> np.ndarray:
+    """Return (by*bx, len(POSITIONS)) luminance DCT coefficients."""
+    luma = rgb[..., :3].astype(np.float64) @ _LUMA
+    coeffs = dctn(_blocks(luma, by, bx), axes=(-2, -1), norm='ortho')
+    rows = [r for r, _ in POSITIONS]
+    cols = [c for _, c in POSITIONS]
+    return coeffs[:, :, rows, cols].reshape(by * bx, len(POSITIONS))
+
+
+def _bits_from_coeffs(coeffs: np.ndarray) -> np.ndarray:
+    return (np.round(coeffs / _HALF).astype(np.int64) & 1).astype(np.uint8)
 
 
 class DctStegEmbedder:
-    """
-    DCT-based steganography using coefficient parity.
-
-    Embeds data in mid-frequency DCT coefficients of the green channel
-    by enforcing parity (even=0, odd=1) with a large modification step
-    to withstand DCT/IDCT rounding errors.
-    """
+    """QIM steganography in luminance DCT coefficients."""
 
     def __init__(self, quality: int = 85):
+        # ``quality`` is kept for API compatibility; the embedding margin
+        # (STEP) is fixed so extraction needs no parameters.
         self.quality = quality
         self.last_capacity = 0
+        self.last_used = 0
 
     def _usable_positions(self):
-        """Single coefficient per block for zero cross-interference."""
-        return [(1, 2)]
+        return list(POSITIONS)
 
     def calculate_capacity(self, image: Image.Image) -> int:
         width, height = image.size
-        blocks_x = width // 8
-        blocks_y = height // 8
-        if blocks_x < 1 or blocks_y < 1:
-            return 0
-
-        total_blocks = blocks_x * blocks_y
-        positions_per_block = len(self._usable_positions())
-        total_bits = total_blocks * positions_per_block
-        header_bits = (len(MAGIC_NUMBER) + HEADER_SIZE) * 8
-        capacity = max(0, (total_bits - header_bits) // 8)
+        total_bits = (width // 8) * (height // 8) * len(POSITIONS)
+        capacity = max(0, (total_bits - sp.HEADER_BITS) // 8)
         self.last_capacity = capacity
         return capacity
+
+    def _encrypt_data(self, data: str, password: str) -> bytes:
+        return sp.encrypt(data.encode('utf-8'), password)
+
+    def _decrypt_data(self, encrypted_data: bytes, password: str) -> str:
+        return sp.decrypt(encrypted_data, password).decode('utf-8', errors='replace')
+
+    # ------------------------------------------------------------------
 
     def embed_data(
         self,
         image_path: str,
-        data: str,
+        data: sp.PayloadLike,
         output_path: str,
         password: Optional[str] = None,
     ) -> Tuple[bool, str, dict]:
+        """Hide text or a ``stego_payload.Payload`` in luminance DCT coefficients."""
         try:
-            img = Image.open(image_path)
-            if img.mode == 'RGBA':
-                img = img.convert('RGB')
-            elif img.mode != 'RGB':
-                img = img.convert('RGB')
+            data = sp.as_payload(data)
+            with Image.open(image_path) as src:
+                img = src.convert('RGBA' if src.mode in ('RGBA', 'LA', 'PA') else 'RGB')
 
             width, height = img.size
-            blocks_x = width // 8
-            blocks_y = height // 8
-
-            if blocks_x < 1 or blocks_y < 1:
+            by, bx = height // 8, width // 8
+            if by < 1 or bx < 1:
                 return False, "Image too small (minimum 8x8 pixels)", {}
 
-            r_ch, g, b_ch = img.split()
-            g_arr = np.array(g, dtype=np.float32)
-
-            if password:
-                data_bytes = self._encrypt_data(data, password)
-                is_encrypted = True
-            else:
-                data_bytes = data.encode('utf-8')
-                is_encrypted = False
-
-            data_length = len(data_bytes)
-
-            checksum = hashlib.md5(data_bytes).digest()[:8]
-            encrypted_flag = b'\x01' if is_encrypted else b'\x00'
-            header = MAGIC_NUMBER + encrypted_flag + struct.pack('<I', data_length) + checksum
-            full_data = header + data_bytes
-            bit_string = ''.join(format(byte, '08b') for byte in full_data)
-
-            usable = self._usable_positions()
-            bits_per_block = len(usable)
-            total_blocks = blocks_x * blocks_y
-            needed_blocks = (len(bit_string) + bits_per_block - 1) // bits_per_block
-
-            if needed_blocks > total_blocks:
+            capacity = self.calculate_capacity(img)
+            if capacity <= 0:
+                return False, ("Image too small: it cannot even hold the "
+                               f"{sp.HEADER_BYTES}-byte header"), {}
+            needed = sp.encoded_size(data, password)
+            if needed > capacity:
                 return False, (
-                    f"Data too large! Need {len(bit_string)} bits "
-                    f"({needed_blocks} blocks) but only {total_blocks} blocks available"
+                    f"Data too large! Maximum: {capacity} bytes, Provided: {needed} bytes"
                 ), {}
 
-            g_blocks = self._split_into_blocks(g_arr, blocks_x, blocks_y)
-            quant = self._make_quant_table()
+            framed = sp.build(MAGIC_NUMBER, data, password)
+            body_len, encrypted = framed.size, framed.encrypted
+            bits = np.unpackbits(np.frombuffer(framed.stream, dtype=np.uint8))
+            n_slots = by * bx * len(POSITIONS)
+            target = np.zeros(n_slots, dtype=np.uint8)
+            target[:bits.size] = bits
+            active = np.zeros(n_slots, dtype=bool)
+            active[:bits.size] = True
+            target = target.reshape(by * bx, len(POSITIONS))
+            active = active.reshape(by * bx, len(POSITIONS))
 
-            bit_idx = 0
-            embedded_blocks = 0
+            rgb = np.array(img, dtype=np.float64)
+            out = rgb.copy()
+            basis = self._basis()
+            failing = active.any(axis=1)
 
-            for by in range(blocks_y):
-                for bx in range(blocks_x):
-                    if bit_idx >= len(bit_string):
-                        break
-
-                    block = g_blocks[by][bx]
-                    block_bits = []
-                    block_targets = []
-                    for r, c in usable:
-                        if bit_idx + len(block_bits) >= len(bit_string):
-                            break
-                        block_targets.append(int(bit_string[bit_idx + len(block_bits)]))
-                        block_bits.append(None)
-
-                    if not block_targets:
-                        continue
-
-                    num_block_bits = len(block_targets)
-                    correction_attempt = 0
-
-                    while correction_attempt < MAX_CORRECTIONS:
-                        dct_block = _dct2d(block - 128)
-                        quantized = np.round(dct_block / quant)
-                        step = PARITY_STEP + correction_attempt
-
-                        all_stable = True
-                        for i, (ur, uc) in enumerate(usable[:num_block_bits]):
-                            target = block_targets[i]
-                            val = int(quantized[ur, uc])
-                            current_parity = abs(val) & 1
-                            if current_parity != target:
-                                all_stable = False
-                                if val >= 0:
-                                    quantized[ur, uc] = val + step
-                                else:
-                                    quantized[ur, uc] = val - step
-                            elif abs(val) < SAFE_MARGIN:
-                                all_stable = False
-                                if val >= 0:
-                                    quantized[ur, uc] = val + 2
-                                else:
-                                    quantized[ur, uc] = val - 2
-
-                        if all_stable:
-                            break
-
-                        dequantized = quantized * quant
-                        spatial = _idct2d(dequantized) + 128
-                        spatial = np.clip(spatial, 0, 255)
-                        block = spatial
-                        correction_attempt += 1
-
-                    g_blocks[by][bx] = block
-                    bit_idx += num_block_bits
-                    embedded_blocks += 1
-
-                if bit_idx >= len(bit_string):
+            for attempt in range(MAX_PASSES):
+                coeffs = _read_coeffs(np.round(out), by, bx)
+                scaled = coeffs / _HALF
+                nearest = np.round(scaled)
+                margin = np.abs(scaled - nearest)          # 0 = on the lattice
+                wrong = ((nearest.astype(np.int64) & 1) != target) | (margin > 0.25)
+                failing = (wrong & active).any(axis=1)
+                if not failing.any():
                     break
 
-            g_out = self._merge_blocks(g_blocks, blocks_x, blocks_y, height, width)
-            g_out = g_out.astype(np.uint8)
+                if attempt >= 2:
+                    # A block that still fails is clipping at 0/255: pull it
+                    # toward mid-grey so the change has room, then re-measure.
+                    blocks_rgb = out[:by * 8, :bx * 8, :3].reshape(by, 8, bx, 8, 3).swapaxes(1, 2)
+                    fb = failing.reshape(by, bx)
+                    blocks_rgb[fb] = 128 + (blocks_rgb[fb] - 128) * 0.85
+                    out[:by * 8, :bx * 8, :3] = blocks_rgb.swapaxes(1, 2).reshape(by * 8, bx * 8, 3)
+                    coeffs = _read_coeffs(out, by, bx)
+                    scaled = coeffs / _HALF
+                    nearest = np.round(scaled)
 
-            g_img = Image.fromarray(g_out, 'L')
-            out_rgb = Image.merge('RGB', (r_ch, g_img, b_ch))
-            out_rgb.save(output_path, 'PNG')
+                # Nearest lattice point with the right parity.
+                k = nearest.copy()
+                bad_parity = (k.astype(np.int64) & 1) != target
+                k[bad_parity] += np.where(scaled[bad_parity] >= k[bad_parity], 1, -1)
+                delta = np.where(active, k * _HALF - coeffs, 0.0)
+                delta[~failing] = 0.0
 
-            self.last_used = data_length
+                spatial = np.einsum('np,pij->nij', delta, basis).reshape(by, bx, 8, 8)
+                out[:by * 8, :bx * 8, :3] += _unblock(spatial)[..., None]
+                np.clip(out, 0, 255, out=out)
 
+            final = np.round(out).astype(np.uint8)
+            check = _bits_from_coeffs(_read_coeffs(final, by, bx))
+            if np.any((check != target) & active):
+                return False, "Could not embed reliably in this image (too many saturated blocks)", {}
+
+            Image.fromarray(final, img.mode).save(output_path, 'PNG')
+
+            diff = final[..., :3].astype(np.float64) - rgb[..., :3]
+            mse = float(np.mean(diff ** 2))
+            psnr = float('inf') if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+
+            self.last_used = body_len
+            blocks_used = int(np.ceil(bits.size / len(POSITIONS)))
             stats = {
-                'data_size': data_length,
-                'capacity': self.last_capacity,
-                'utilization': (
-                    f"{(data_length / self.last_capacity * 100):.1f}%"
-                    if self.last_capacity > 0 else "N/A"
-                ),
-                'encrypted': is_encrypted,
-                'blocks_used': embedded_blocks,
-                'total_blocks': total_blocks,
+                'data_size': body_len,
+                'capacity': capacity,
+                'utilization': f"{(body_len / capacity * 100):.1f}%" if capacity else "N/A",
+                'encrypted': encrypted,
+                'blocks_used': blocks_used,
+                'total_blocks': by * bx,
+                'psnr_db': round(psnr, 1),
                 'image_size': f"{width}x{height}",
             }
-
-            return True, f"Successfully embedded {data_length} bytes in DCT coefficients", stats
+            return True, f"Successfully embedded {body_len} bytes in DCT coefficients", stats
 
         except Exception as e:
             return False, f"Error embedding data: {str(e)}", {}
+
+    def extract_payload(
+        self,
+        image_path: str,
+        password: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[sp.Payload]]:
+        """Extract the hidden text or file. Returns ``(success, message, payload)``."""
+        try:
+            with Image.open(image_path) as img:
+                rgb = np.asarray(img.convert('RGB'))
+
+            by, bx = rgb.shape[0] // 8, rgb.shape[1] // 8
+            n_slots = by * bx * len(POSITIONS)
+
+            def read(n_bytes):
+                # Transform only the block rows that hold these bits. Doing
+                # the whole image first cost ~10 GB on a 169 MP image, even
+                # when it held no payload at all.
+                n_bits = n_bytes * 8
+                rows = min(by, -(-n_bits // (bx * len(POSITIONS))))
+                bits = _bits_from_coeffs(_read_coeffs(rgb[:rows * 8], rows, bx)).reshape(-1)
+                return np.packbits(bits[:n_bits]).tobytes()
+
+            if by < 1 or bx < 1 or n_slots < sp.HEADER_BITS:
+                return False, "No hidden data found (image too small)", None
+            try:
+                payload, flag = sp.read_stream(read, n_slots // 8, MAGIC_NUMBER, password)
+            except sp.PayloadError as e:
+                return False, str(e), None
+            return True, sp.success_message(payload, flag), payload
+
+        except Exception as e:
+            return False, f"Error extracting data: {str(e)}", None
 
     def extract_data(
         self,
         image_path: str,
         password: Optional[str] = None,
     ) -> Tuple[bool, str, str]:
-        try:
-            img = Image.open(image_path)
-            if img.mode != 'RGB':
-                img = img.convert('RGB')
-
-            width, height = img.size
-            blocks_x = width // 8
-            blocks_y = height // 8
-
-            _, g, _ = img.split()
-            g_arr = np.array(g, dtype=np.float32)
-            g_blocks = self._split_into_blocks(g_arr, blocks_x, blocks_y)
-            quant = self._make_quant_table()
-            usable = self._usable_positions()
-
-            header_bits_needed = (len(MAGIC_NUMBER) + 1 + 4 + 8) * 8
-            header_bits = self._extract_bits(
-                g_blocks, blocks_x, blocks_y, quant, usable, header_bits_needed
-            )
-
-            header_bytes = self._bits_to_bytes(header_bits)
-
-            magic = bytes(header_bytes[:len(MAGIC_NUMBER)])
-            if magic != MAGIC_NUMBER:
-                return False, "No hidden data found (invalid magic number)", ""
-
-            offset = len(MAGIC_NUMBER)
-            is_encrypted = header_bytes[offset] == 1
-            offset += 1
-
-            data_length = struct.unpack('<I', bytes(header_bytes[offset:offset+4]))[0]
-            offset += 4
-
-            stored_checksum = bytes(header_bytes[offset:offset+8])
-
-            if data_length < 0 or data_length > 10_000_000:
-                return False, "Invalid data length in header", ""
-
-            total_bits_needed = (len(MAGIC_NUMBER) + 1 + 4 + 8 + data_length) * 8
-            all_bits = self._extract_bits(
-                g_blocks, blocks_x, blocks_y, quant, usable, total_bits_needed
-            )
-
-            all_bytes = self._bits_to_bytes(all_bits)
-            offset = len(MAGIC_NUMBER) + 1 + 4 + 8
-            data_bytes = bytes(all_bytes[offset:offset+data_length])
-
-            if len(data_bytes) != data_length:
-                return False, "Incomplete data extraction (truncated image)", ""
-
-            calculated_checksum = hashlib.md5(data_bytes).digest()[:8]
-            if calculated_checksum != stored_checksum:
-                return False, "Data corruption detected (checksum mismatch)", ""
-
-            if is_encrypted:
-                if not password:
-                    return False, "Data is encrypted but no password provided", ""
-                try:
-                    data_str = self._decrypt_data(data_bytes, password)
-                except Exception as e:
-                    return False, f"Decryption failed: {str(e)}", ""
-            else:
-                data_str = data_bytes.decode('utf-8', errors='replace')
-
-            return True, f"Successfully extracted {data_length} bytes", data_str
-
-        except Exception as e:
-            return False, f"Error extracting data: {str(e)}", ""
-
-    def _extract_bits(self, g_blocks, blocks_x, blocks_y, quant, usable, num_bits):
-        bits = []
-        for by in range(blocks_y):
-            for bx in range(blocks_x):
-                if len(bits) >= num_bits:
-                    break
-                block = g_blocks[by][bx]
-                dct_block = _dct2d(block - 128)
-                quantized = np.round(dct_block / quant)
-
-                for r, c in usable:
-                    if len(bits) >= num_bits:
-                        break
-                    val = int(quantized[r, c])
-                    bits.append(str(abs(val) & 1))
-
-                if len(bits) >= num_bits:
-                    break
-            if len(bits) >= num_bits:
-                break
-        return bits
+        """Extract hidden text; see :meth:`extract_payload` for files."""
+        ok, msg, payload = self.extract_payload(image_path, password)
+        return ok, msg, sp.text_of(payload)
 
     @staticmethod
-    def _bits_to_bytes(bits):
-        result = bytearray()
-        for i in range(0, len(bits), 8):
-            byte_bits = ''.join(bits[i:i+8])
-            if len(byte_bits) == 8:
-                result.append(int(byte_bits, 2))
-        return result
-
-    def _split_into_blocks(self, arr, blocks_x, blocks_y):
-        blocks = []
-        for by in range(blocks_y):
-            row = []
-            for bx in range(blocks_x):
-                block = arr[by*8:(by+1)*8, bx*8:(bx+1)*8]
-                row.append(block.copy())
-            blocks.append(row)
-        return blocks
-
-    def _merge_blocks(self, blocks, blocks_x, blocks_y, height, width):
-        result = np.zeros((blocks_y * 8, blocks_x * 8), dtype=np.float32)
-        for by in range(blocks_y):
-            for bx in range(blocks_x):
-                result[by*8:(by+1)*8, bx*8:(bx+1)*8] = blocks[by][bx]
-        return result[:height, :width]
-
-    def _make_quant_table(self):
-        if self.quality >= 50:
-            scale = (100 - self.quality) / 50.0
-        else:
-            scale = 50.0 / self.quality
-        q = JPEG_LUM_QUANT * scale
-        q[q < 1] = 1
-        return q
-
-    def _encrypt_data(self, data: str, password: str) -> bytes:
-        key = hashlib.sha256(password.encode()).digest()
-        data_bytes = data.encode('utf-8')
-        encrypted = bytearray()
-        for i, byte in enumerate(data_bytes):
-            encrypted.append(byte ^ key[i % len(key)])
-        return bytes(encrypted)
-
-    def _decrypt_data(self, encrypted_data: bytes, password: str) -> str:
-        key = hashlib.sha256(password.encode()).digest()
-        decrypted = bytearray()
-        for i, byte in enumerate(encrypted_data):
-            decrypted.append(byte ^ key[i % len(key)])
-        return bytes(decrypted).decode('utf-8', errors='replace')
+    def _basis() -> np.ndarray:
+        """(len(POSITIONS), 8, 8) spatial patterns of each unit coefficient."""
+        out = np.zeros((len(POSITIONS), 8, 8))
+        for i, (r, c) in enumerate(POSITIONS):
+            unit = np.zeros((8, 8))
+            unit[r, c] = 1.0
+            out[i] = idctn(unit, norm='ortho')
+        return out

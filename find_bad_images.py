@@ -9,7 +9,10 @@ Like Tupac, Jeff believed in bringing people together and always lending a hand 
 May your photos always be as clear as the memories they capture, and may we all strive to help others as Jeff did.
 """
 
-from find_bad_images import *
+import sys
+
+from find_bad_images import *  # noqa: F401,F403
+from find_bad_images import main
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -14,7 +14,7 @@ import argparse
 import os
 import sys
 
-from utils import setup_logging
+from twopac_utils import setup_logging
 
 
 def cmd_detect(args):
@@ -26,14 +26,13 @@ def cmd_detect(args):
             target, sensitivity=args.sensitivity
         )
 
-        if confidence >= 70:
-            label = "HIGH SUSPICION"
-        elif confidence >= 40:
-            label = "MODERATE SUSPICION"
-        else:
-            label = "LOW SUSPICION"
-
-        print(f"\nConfidence: {confidence:.1f}% — {label}\n")
+        verdict = "SUSPICIOUS" if is_suspicious else "NO HIDDEN DATA DETECTED"
+        print(f"\n{verdict} — score {confidence:.1f}% (sensitivity: {args.sensitivity})")
+        ws = details.get('weighted_stego_analysis', {}).get('details', {})
+        if ws.get('estimated_rate', 0) >= rat_finder.RATE_THRESHOLDS['high']:
+            print(f"Estimated LSB payload: {ws['estimated_rate'] * 100:.1f}% of capacity "
+                  f"(~{ws.get('estimated_payload_bytes', 0):,} bytes)")
+        print()
         for key, result in details.items():
             if isinstance(result, dict):
                 susp = result.get('suspicious', False)
@@ -42,6 +41,7 @@ def cmd_detect(args):
                 print(f"  {key}: {conf:.0f}% — {status}")
             else:
                 print(f"  {key}: {result}")
+        return 1 if is_suspicious else 0
 
     elif os.path.isdir(target):
         setup_logging(args.verbose, args.no_color)
@@ -70,38 +70,46 @@ def cmd_detect(args):
 def cmd_scan(args):
     from find_bad_images import main as scan_main
 
-    sys.argv = [
-        'ratfinder.py', 'scan',
-        args.directory,
-    ]
+    argv = [args.directory]
     if args.thorough:
-        sys.argv.append('--thorough')
+        argv.append('--thorough')
     if args.check_visual:
-        sys.argv.append('--check-visual')
+        argv.append('--check-visual')
     if args.sensitivity:
-        sys.argv.extend(['--sensitivity', args.sensitivity])
+        argv.extend(['--sensitivity', args.sensitivity])
+    if args.ignore_eof:
+        argv.append('--ignore-eof')
+    if args.non_recursive:
+        argv.append('--non-recursive')
+    if args.security_checks:
+        argv.append('--security-checks')
     if args.repair:
-        sys.argv.append('--repair')
+        argv.append('--repair')
     if args.backup_dir:
-        sys.argv.extend(['--backup-dir', args.backup_dir])
+        argv.extend(['--backup-dir', args.backup_dir])
     if args.move_to:
-        sys.argv.extend(['--move-to', args.move_to])
-    elif args.delete:
-        sys.argv.append('--delete')
+        argv.extend(['--move-to', args.move_to])
+    if args.delete:
+        argv.append('--delete')
+    if args.dry_run:
+        argv.append('--dry-run')
     if args.workers:
-        sys.argv.extend(['--workers', str(args.workers)])
+        argv.extend(['--workers', str(args.workers)])
     if args.formats:
-        sys.argv.extend(['--formats'] + args.formats)
+        argv.extend(['--formats'] + args.formats)
     if args.resume:
-        sys.argv.extend(['--resume', args.resume])
+        argv.extend(['--resume', args.resume])
+    if args.progress_dir:
+        argv.extend(['--progress-dir', args.progress_dir])
     if args.output:
-        sys.argv.extend(['--output', args.output])
+        argv.extend(['--output', args.output])
     if args.verbose:
-        sys.argv.append('--verbose')
+        argv.append('--verbose')
     if args.no_color:
-        sys.argv.append('--no-color')
+        argv.append('--no-color')
 
-    return scan_main()
+    # 0 = clean, 1 = corrupt files found, 2 = error
+    return scan_main(argv)
 
 
 def cmd_check(args):
@@ -112,26 +120,26 @@ def cmd_check(args):
         print(f"Error: '{path}' not found")
         return 1
 
-    sens_map = {'low': 'low', 'medium': 'medium', 'high': 'high'}
-    sensitivity = sens_map.get(args.sensitivity, 'medium')
-
     valid = is_valid_image(path, thorough=True,
-                           sensitivity=sensitivity,
+                           sensitivity=args.sensitivity,
                            check_visual=args.check_visual)
 
     if valid:
         print(f"\n  VALID — {path}")
         print("  No structural or visual issues detected.")
         return 0
+
+    issues = diagnose_image_issue(path)
+    print(f"\n  ISSUES — {path}")
+    if isinstance(issues, dict):
+        for key, value in issues.items():
+            print(f"  - {key}: {value}")
+    elif isinstance(issues, tuple) and len(issues) == 2:
+        issue_type, details = issues
+        print(f"  - {issue_type.replace('_', ' ')}: {details}")
     else:
-        issues = diagnose_image_issue(path)
-        print(f"\n  ISSUES — {path}")
-        if isinstance(issues, dict):
-            for key, value in issues.items():
-                print(f"  - {key}: {value}")
-        else:
-            print(f"  - {issues}")
-        return 1
+        print(f"  - {issues}")
+    return 1
 
 
 def main():
@@ -152,21 +160,34 @@ def main():
     p_detect.add_argument('--visual-reports', action='store_true')
     p_detect.add_argument('--reports-dir', help='Directory for visual reports')
 
-    p_scan = sub.add_parser('scan', help='Scan directory for corrupt images')
+    # Global flags may also be given after the subcommand; SUPPRESS keeps the
+    # subparser from overwriting a value given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--verbose', '-v', action='store_true', default=argparse.SUPPRESS, help='Debug logging')
+    common.add_argument('--no-color', action='store_true', default=argparse.SUPPRESS, help='Disable colored output')
+
+    p_scan = sub.add_parser('scan', parents=[common], help='Scan directory for corrupt images',
+                            description='Exit status: 0 = clean, 1 = corrupt files found, 2 = error.')
     p_scan.add_argument('directory', help='Directory to scan')
     p_scan.add_argument('--thorough', action='store_true', help='Deep structure + decode checks')
     p_scan.add_argument('--check-visual', action='store_true', help='Detect visual corruption')
     p_scan.add_argument('--sensitivity', choices=['low', 'medium', 'high'])
-    p_scan.add_argument('--repair', action='store_true', help='Attempt repair')
+    p_scan.add_argument('--ignore-eof', action='store_true', help='Accept truncated but viewable files')
+    p_scan.add_argument('--non-recursive', action='store_true', help='Do not descend into subdirectories')
+    p_scan.add_argument('--security-checks', action='store_true', help='Skip oversized files/images (never deleted)')
+    p_scan.add_argument('--repair', action='store_true', help='Attempt repair (in place)')
     p_scan.add_argument('--backup-dir', help='Backup originals before repair')
-    p_scan.add_argument('--move-to', help='Move bad files to directory')
-    p_scan.add_argument('--delete', action='store_true', help='Delete corrupt files')
+    action = p_scan.add_mutually_exclusive_group()
+    action.add_argument('--move-to', help='Move bad files to directory')
+    action.add_argument('--delete', action='store_true', help='Delete corrupt files')
+    p_scan.add_argument('--dry-run', action='store_true', help='Modify nothing (no delete/move/repair)')
     p_scan.add_argument('--workers', type=int)
-    p_scan.add_argument('--formats', nargs='+', help='Formats to check (JPEG PNG GIF ...)')
+    p_scan.add_argument('--formats', nargs='+', help='Formats to check, case-insensitive (JPEG PNG GIF ...)')
     p_scan.add_argument('--resume', help='Resume session ID')
+    p_scan.add_argument('--progress-dir', help='Directory for session progress files')
     p_scan.add_argument('--output', help='Save results to file')
 
-    p_check = sub.add_parser('check', help='Check a single image file')
+    p_check = sub.add_parser('check', parents=[common], help='Check a single image file')
     p_check.add_argument('file', help='Image file to check')
     p_check.add_argument('--check-visual', action='store_true', help='Detect visual corruption')
     p_check.add_argument('--sensitivity', default='medium', choices=['low', 'medium', 'high'])

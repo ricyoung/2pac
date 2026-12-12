@@ -24,3 +24,8 @@ venv.bak/
 .qwen/
 
 docs/*.jpg
+
+# Packaging
+build/
+dist/
+*.egg-info/

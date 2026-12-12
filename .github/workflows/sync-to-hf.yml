@@ -5,12 +5,21 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   sync:
+    needs: tests   # never deploy a build that fails its tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Push to Hugging Face Space
         env:
@@ -23,6 +32,9 @@ jobs:
           # historical binary files that HF rejects
           git checkout --orphan hf-sync
           git add -A
+          # The Space only runs app.py: leave out tests, CI config and
+          # development files.
+          git rm -r -q --cached --ignore-unmatch tests .github requirements-dev.txt
           git commit -m "Sync to HF Space: $(git log -1 --format=%s origin/main)"
 
           git remote add space https://richardyoung:$HF_TOKEN@huggingface.co/spaces/richardyoung/2pac || true

@@ -14,21 +14,21 @@ import sys
 import argparse
 import concurrent.futures
 import logging
-import tempfile
+import io
 import numpy as np
 from pathlib import Path
 from PIL import Image
-import matplotlib.pyplot as plt
 from scipy import stats
+from scipy.ndimage import convolve
 import colorama
 from tqdm import tqdm
-from utils import setup_logging
+from twopac_utils import setup_logging
 
 # Initialize colorama
 colorama.init()
 
 # Version
-VERSION = "0.2.0"
+VERSION = "0.4.0"
 
 def print_banner():
     """Print RAT Finder themed ASCII art banner"""
@@ -40,7 +40,7 @@ def print_banner():
     ██║  ██║██║  ██║   ██║      ██║     ██║██║ ╚████║██████╔╝███████╗██║  ██║
     ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝      ╚═╝     ╚═╝╚═╝  ╚═══╝╚═════╝ ╚══════╝╚═╝  ╚═╝
     ╔═══════════════════════════════════════════════════════════════════════╗
-    ║ Steganography Detection Tool (v0.2.0) - Part of the 2PAC toolkit       ║
+    ║ Steganography Detection Tool (v0.3.0) - Part of the 2PAC toolkit       ║
     ║ "What the eyes see and the ears hear, the mind believes"               ║
     ╚═══════════════════════════════════════════════════════════════════════╝
     """
@@ -97,15 +97,13 @@ def perform_ela_analysis(image_path, quality=75):
             if original_img.mode != 'RGB':
                 original_img = original_img.convert('RGB')
                 
-            # Create a temporary file for the resaved image
-            temp_file = tempfile.NamedTemporaryFile(suffix='.jpg', delete=True)
-            resaved_path = temp_file.name
-                
-            # Save the image with the specified quality
-            original_img.save(resaved_path, quality=quality)
-            
+            # Recompress in memory (no temp file)
+            buf = io.BytesIO()
+            original_img.save(buf, 'JPEG', quality=quality)
+            buf.seek(0)
+
             # Read the resaved image
-            with Image.open(resaved_path) as resaved_img:
+            with Image.open(buf) as resaved_img:
                 # Convert both to numpy arrays
                 original_array = np.array(original_img).astype('int32')
                 resaved_array = np.array(resaved_img).astype('int32')
@@ -216,72 +214,254 @@ def perform_ela_analysis(image_path, quality=75):
         logging.debug(f"Error performing ELA on {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
 
-def check_lsb_anomalies(image_path, threshold=0.03):
+# Analyse at most this many pixels (top-left crop: sequential embedding
+# starts there). Structural LSB estimators need no more for a stable answer.
+MAX_ANALYSIS_PIXELS = 4_000_000
+MIN_ANALYSIS_PIXELS = 64 * 64
+
+# Embedding-rate thresholds per sensitivity: 'high' flags smaller payloads.
+RATE_THRESHOLDS = {'low': 0.10, 'medium': 0.05, 'high': 0.03}
+# Minimum sequential run (fraction of the image) for the chi-square attack.
+CHI_SQUARE_MIN_RUN = {'low': 0.25, 'medium': 0.15, 'high': 0.10}
+
+_KB_PREDICTOR = np.array([[-1, 2, -1], [2, 0, 2], [-1, 2, -1]], dtype=np.float64) / 4
+
+
+def _load_rgb_array(image_path):
+    """Load an image as uint8 RGB, cropped to MAX_ANALYSIS_PIXELS."""
+    with Image.open(image_path) as img:
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        arr = np.asarray(img, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h * w > MAX_ANALYSIS_PIXELS:
+        side = int(np.sqrt(MAX_ANALYSIS_PIXELS))
+        arr = arr[:min(h, side), :min(w, side)]
+    return arr
+
+
+def _rate_to_confidence(rate, offset=0.01, scale=0.04):
+    """Map an estimated embedding rate (0..1) to a 0-95 suspicion score."""
+    excess = max(0.0, rate - offset)
+    return float(min(95.0, 100.0 * (1.0 - np.exp(-excess / scale))))
+
+
+def _chi_square_stat(hist):
+    """Pairs-of-values statistic and the number of usable pairs."""
+    even, odd = hist[0::2], hist[1::2]
+    expected = (even + odd) / 2.0
+    usable = expected >= 5
+    k = int(usable.sum())
+    if k < 2:
+        return 0.0, k
+    chi = np.sum((even[usable] - expected[usable]) ** 2 / expected[usable])
+    return float(chi), k
+
+
+def _chi_square_pov(hist):
+    """Westfeld-Pfitzmann pairs-of-values test; returns P(embedding)."""
+    chi, k = _chi_square_stat(hist)
+    if k < 2:
+        return 0.0
+    return float(stats.chi2.sf(chi, k - 1))
+
+
+def _consistent_with_embedding(chi, k):
     """
-    Detect potential LSB steganography by analyzing bit plane patterns.
-    
-    Args:
-        image_path: Path to the image
-        threshold: Threshold for statistical anomaly detection
-    
+    True when the statistic is what full LSB replacement would produce.
+
+    With random message bits each pair count is Binomial(n, 1/2), so the
+    statistic follows chi2(k)/2: mean k/2, SD sqrt(k/2). A clean prefix
+    gives about k or (usually far) more. The cut sits 3 SD above the
+    embedded mean, about midway between the two for typical k; the classic
+    P > 0.95 cut is only ~2.3 SD out, so ordinary fluctuations broke the
+    run estimate about once in a few hundred images.
+    """
+    if k < 2:
+        return False
+    return chi < k / 2.0 + 3.0 * np.sqrt(k / 2.0)
+
+
+def check_lsb_anomalies(image_path, threshold=0.03, steps=100, sensitivity='medium'):
+    """
+    Chi-square attack on LSB replacement (Westfeld & Pfitzmann, 1999).
+
+    LSB replacement makes the counts of each pair of values (2k, 2k+1)
+    converge. The test measures how equal those pairs are, over growing
+    prefixes of the image in embedding order (row-major, channels
+    interleaved, exactly how 2PAC and most simple tools write). A long run
+    of prefixes whose statistic matches full embedding means a sequential
+    payload of about that fraction of the image. ``threshold`` is kept for API
+    compatibility.
+
     Returns:
         (is_suspicious, confidence, details)
     """
     try:
-        with Image.open(image_path) as img:
-            # Convert to RGB
-            if img.mode != 'RGB':
-                img = img.convert('RGB')
-                
-            # Get image data as numpy array
-            img_array = np.array(img)
-            
-            # Extract least significant bits from each channel
-            red_lsb = img_array[:,:,0] % 2
-            green_lsb = img_array[:,:,1] % 2
-            blue_lsb = img_array[:,:,2] % 2
-            
-            # Calculate statistics
-            # Chi-square test to detect non-random patterns in LSB
-            red_chi = stats.chisquare(np.bincount(red_lsb.flatten()))[1]
-            green_chi = stats.chisquare(np.bincount(green_lsb.flatten()))[1]
-            blue_chi = stats.chisquare(np.bincount(blue_lsb.flatten()))[1]
-            
-            # Calculate entropy of the LSB plane
-            red_entropy = stats.entropy(np.bincount(red_lsb.flatten()))
-            green_entropy = stats.entropy(np.bincount(green_lsb.flatten()))
-            blue_entropy = stats.entropy(np.bincount(blue_lsb.flatten()))
-            
-            # Suspicious if chi-square test shows non-random distribution
-            # or if entropy is too high (close to 1 for random, lower for non-random)
-            chi_suspicious = min(red_chi, green_chi, blue_chi) < threshold
-            entropy_suspicious = abs(np.mean([red_entropy, green_entropy, blue_entropy]) - 1.0) > 0.1
-            
-            # Calculate a confidence score (0-100%)
-            confidence = 0
-            if chi_suspicious:
-                confidence += 50
-            if entropy_suspicious:
-                confidence += 30
-                
-            # Additional checks for common LSB steganography patterns
-            # Check for abnormal color distributions
-            color_distribution = np.std([np.std(red_lsb), np.std(green_lsb), np.std(blue_lsb)])
-            if color_distribution < 0.1:  # Suspicious if too uniform
-                confidence += 20
-                
-            is_suspicious = confidence > 50
-            
-            details = {
-                "chi_square_values": [red_chi, green_chi, blue_chi],
-                "entropy_values": [red_entropy, green_entropy, blue_entropy],
-                "color_distribution": color_distribution
-            }
-            
-            return is_suspicious, confidence, details
+        flat = _load_rgb_array(image_path).reshape(-1)
+        edges = np.linspace(0, flat.size, steps + 1).astype(int)
+        cumulative = np.zeros(256)
+        p_values = []
+        hits = np.zeros(steps, dtype=bool)
+        for i in range(steps):
+            cumulative += np.bincount(flat[edges[i]:edges[i + 1]], minlength=256)
+            chi, k = _chi_square_stat(cumulative)
+            p_values.append(float(stats.chi2.sf(chi, k - 1)) if k >= 2 else 0.0)
+            hits[i] = _consistent_with_embedding(chi, k)
+
+        # Longest prefix where >=80% of the checkpoints look embedded.
+        # Small prefixes are noisy, so isolated misses are allowed.
+        run = 0
+        for i in range(1, steps + 1):
+            if hits[i - 1] and hits[:i].mean() >= 0.8:
+                run = i
+        sequential_fraction = run / steps
+        full_p = p_values[-1] if p_values else 0.0
+
+        min_run = CHI_SQUARE_MIN_RUN.get(sensitivity, 0.15)
+        confidence = 0.0
+        if sequential_fraction == 1.0:  # every prefix looks embedded
+            confidence = 90.0
+        elif sequential_fraction >= min_run:
+            confidence = min(95.0, 50.0 + sequential_fraction * 150.0)
+        is_suspicious = confidence > 0
+
+        details = {
+            "method": "Chi-square attack (Westfeld & Pfitzmann 1999)",
+            "sequential_payload_fraction": sequential_fraction,
+            "full_image_p_value": full_p,
+            "p_value_curve": [round(p, 4) for p in p_values[::10]],
+        }
+        return is_suspicious, confidence, details
     except Exception as e:
         logging.debug(f"Error analyzing LSB in {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
+
+
+def _rs_counts(groups, mask):
+    def smoothness(x):
+        return np.abs(np.diff(x, axis=1)).sum(axis=1)
+
+    f0 = smoothness(groups)
+    pos = groups.copy()
+    pos[:, mask] ^= 1                                  # F1:  2n <-> 2n+1
+    neg = groups.copy()
+    neg[:, mask] = ((groups[:, mask] + 1) ^ 1) - 1     # F-1: 2n-1 <-> 2n
+    fp, fn = smoothness(pos), smoothness(neg)
+    n = len(groups)
+    return ((fp > f0).sum() / n, (fp < f0).sum() / n,
+            (fn > f0).sum() / n, (fn < f0).sum() / n)
+
+
+def _rs_estimate(channel):
+    """Fridrich-Goljan-Du RS estimate of the LSB embedding rate."""
+    ch = channel.astype(np.int32)
+    h4, w4 = ch.shape[0] // 4 * 4, ch.shape[1] // 4 * 4
+    groups = np.concatenate([ch[:, :w4].reshape(-1, 4), ch[:h4, :].T.reshape(-1, 4)])
+    mask = np.array([False, True, True, False])
+    r, s, rn, sn = _rs_counts(groups, mask)
+    r1, s1, rn1, sn1 = _rs_counts(groups ^ 1, mask)
+    d0, d1, dn0, dn1 = r - s, r1 - s1, rn - sn, rn1 - sn1
+    a = 2 * (d1 + d0)
+    b = dn0 - dn1 - d1 - 3 * d0
+    c = d0 - dn0
+    counts = {'R_M': r, 'S_M': s, 'R_-M': rn, 'S_-M': sn}
+    no_real_root = False
+    if abs(a) < 1e-12:
+        z = -c / b if b else 0.0
+    else:
+        disc = b * b - 4 * a * c
+        if disc < 0:
+            # No real root: happens near full embedding. Take the real
+            # part (the vertex) instead of reporting 0.
+            z = -b / (2 * a)
+            no_real_root = True
+        else:
+            roots = ((-b + np.sqrt(disc)) / (2 * a), (-b - np.sqrt(disc)) / (2 * a))
+            z = min(roots, key=abs)
+    rate = float(z / (z - 0.5)) if z != 0.5 else 1.0
+    if no_real_root:
+        rate = float(np.clip(rate, 0.0, 1.0))
+    return rate, counts
+
+
+def _spa_estimate(channel):
+    """Dumitrescu-Wu-Wang sample pair analysis estimate of the embedding rate."""
+    ch = channel.astype(np.int32)
+    u = np.concatenate([ch[:, :-1].ravel(), ch[:-1, :].ravel()])
+    v = np.concatenate([ch[:, 1:].ravel(), ch[1:, :].ravel()])
+    pairs = u.size
+    v_even = (v & 1) == 0
+    x = int(np.sum((v_even & (u < v)) | (~v_even & (u > v))))
+    y = int(np.sum((v_even & (u > v)) | (~v_even & (u < v))))
+    k = int(np.sum((u >> 1) == (v >> 1)))
+    a, b, c = 2.0 * k, 2.0 * (2 * x - pairs), float(y - x)
+    if a == 0:
+        return 0.0
+    disc = b * b - 4 * a * c
+    if disc < 0:
+        # No real root (near full embedding): use the real part.
+        return float(np.clip(-b / a, 0.0, 1.0))
+    beta = min((-b + np.sqrt(disc)) / (2 * a), (-b - np.sqrt(disc)) / (2 * a))
+    return float(2 * beta)
+
+
+def _ws_estimate(channel):
+    """Weighted-stego estimate (Fridrich-Goljan 2004, Ker-Bohme 2008 predictor)."""
+    x = channel.astype(np.float64)
+    if x.shape[0] < 3 or x.shape[1] < 3:
+        return 0.0
+    pred = convolve(x, _KB_PREDICTOR, mode='reflect')[1:-1, 1:-1]
+    neighbours = np.stack([x[i:i + x.shape[0] - 2, j:j + x.shape[1] - 2]
+                           for i in range(3) for j in range(3) if (i, j) != (1, 1)])
+    local_var = neighbours.var(axis=0)
+    centre = x[1:-1, 1:-1]
+    usable = (centre > 0) & (centre < 255)   # saturated pixels bias the estimate
+    if usable.sum() < 100:
+        return 0.0
+    weights = 1.0 / (5.0 + local_var[usable])
+    weights /= weights.sum()
+    sign = 2 * (channel[1:-1, 1:-1][usable].astype(np.int32) & 1) - 1   # s - s_flipped
+    return float(2 * np.sum(weights * sign * (centre[usable] - pred[usable])))
+
+
+def check_weighted_stego(image_path, sensitivity='medium'):
+    """
+    Weighted Stego (WS) analysis: estimates the fraction of pixels carrying
+    LSB-replacement payload. Fridrich & Goljan 2004, with the Ker & Bohme
+    2008 pixel predictor and variance weighting. The most accurate of the
+    classic structural detectors: about 0 on clean photos, and it tracks
+    the true rate whether the payload is sequential or scattered.
+
+    Returns:
+        (is_suspicious, confidence, details)
+    """
+    try:
+        arr = _load_rgb_array(image_path)
+        h, w = arr.shape[:2]
+        rates = {name: _ws_estimate(arr[:, :, c]) for c, name in enumerate(['red', 'green', 'blue'])}
+        rate = float(np.mean(list(rates.values())))
+        confidence = _rate_to_confidence(rate)
+        too_small = h * w < MIN_ANALYSIS_PIXELS
+        if too_small:
+            confidence *= 0.5
+        threshold = RATE_THRESHOLDS.get(sensitivity, 0.05)
+        is_suspicious = rate > threshold and not too_small
+        capacity_bytes = h * w * 3 // 8
+        details = {
+            "method": "Weighted Stego (Fridrich & Goljan 2004; Ker & Bohme 2008)",
+            "estimated_rate": rate,
+            "estimated_payload_bytes": int(max(0.0, min(rate, 1.0)) * capacity_bytes),
+            "channels": rates,
+            "threshold": threshold,
+        }
+        if too_small:
+            details["note"] = "Image is small; estimate is noisy"
+        return is_suspicious, confidence, details
+    except Exception as e:
+        logging.debug(f"Error in WS analysis on {image_path}: {str(e)}")
+        return False, 0, {"error": str(e)}
+
 
 def check_file_size_anomalies(image_path):
     """
@@ -573,310 +753,400 @@ def check_visual_noise_anomalies(image_path):
         logging.debug(f"Error analyzing visual noise in {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
 
-def check_rs_analysis(image_path):
+def check_rs_analysis(image_path, sensitivity='medium'):
     """
-    RS Analysis (Regular/Singular) for LSB steganography detection.
+    RS analysis (Fridrich, Goljan & Du 2001).
 
-    Based on Fridrich et al. 2001. Examines groups of pixels and classifies
-    them by how their total variation changes when LSBs are flipped.
-    In clean images, positive and negative masks produce symmetric R/S counts.
-    LSB embedding breaks this symmetry.
+    Pixels are taken in groups of four and flipped with the mask [0,1,1,0]
+    using both F1 (2n<->2n+1) and the shifted F-1 (2n-1<->2n). For a clean
+    image the regular/singular counts under the two flips match. LSB
+    replacement pushes them apart in a predictable way, so solving the
+    RS quadratic gives the embedding rate. Natural images (especially
+    JPEG-origin ones) show a small positive bias, so the score is offset.
 
     Returns:
         (is_suspicious, confidence, details)
     """
     try:
-        with Image.open(image_path) as img:
-            if img.mode != 'RGB':
-                img = img.convert('RGB')
-            img_array = np.array(img)
-
+        arr = _load_rgb_array(image_path)
         channel_results = {}
-        asymmetries = []
-
+        rates = []
         for c, name in enumerate(['red', 'green', 'blue']):
-            pixels = img_array[:, :, c].flatten().astype(np.int32)
-            n = len(pixels)
-            # Use pairs: mask [1, 0] means flip the first pixel of each pair
-            num_pairs = n // 2
-            if num_pairs == 0:
-                continue
-
-            pairs = pixels[:num_pairs * 2].reshape(num_pairs, 2)
-
-            # Discrimination: |p1 - p0| for each pair
-            d_orig = np.abs(pairs[:, 1] - pairs[:, 0])
-
-            # Positive mask: flip LSB of first pixel
-            flipped_pos = pairs.copy()
-            flipped_pos[:, 0] ^= 1
-            d_pos = np.abs(flipped_pos[:, 1] - flipped_pos[:, 0])
-
-            # Negative mask: flip LSB of second pixel
-            flipped_neg = pairs.copy()
-            flipped_neg[:, 1] ^= 1
-            d_neg = np.abs(flipped_neg[:, 1] - flipped_neg[:, 0])
-
-            # Classify for positive mask
-            r_pos = int(np.sum(d_pos > d_orig))
-            s_pos = int(np.sum(d_pos < d_orig))
-
-            # Classify for negative mask
-            r_neg = int(np.sum(d_neg > d_orig))
-            s_neg = int(np.sum(d_neg < d_orig))
-
-            # Asymmetry: in clean images R_pos - S_pos ≈ R_neg - S_neg
-            # LSB embedding makes them diverge
-            diff_pos = r_pos - s_pos
-            diff_neg = r_neg - s_neg
-            total = r_pos + s_pos + r_neg + s_neg
-            asymmetry = abs(diff_pos - diff_neg) / total if total > 0 else 0
-
-            asymmetries.append(asymmetry)
-            channel_results[name] = {
-                'R_pos': r_pos, 'S_pos': s_pos,
-                'R_neg': r_neg, 'S_neg': s_neg,
-                'asymmetry': asymmetry,
-            }
-
-        if not asymmetries:
-            return False, 0, {"error": "Image too small for RS analysis"}
-
-        max_asym = max(asymmetries)
-        mean_asym = float(np.mean(asymmetries))
-
-        # Threshold: asymmetry > 0.05 is suspicious, > 0.15 is strong
-        is_suspicious = mean_asym > 0.05
-        confidence = min(90, int(mean_asym * 500)) if is_suspicious else 0
-
+            rate, counts = _rs_estimate(arr[:, :, c])
+            rates.append(rate)
+            channel_results[name] = {**counts, 'estimated_rate': rate}
+        rate = float(np.median(rates))
+        confidence = _rate_to_confidence(rate, offset=0.10, scale=0.05)
+        threshold = RATE_THRESHOLDS.get(sensitivity, 0.05) + 0.10
         details = {
-            "mean_asymmetry": mean_asym,
-            "max_asymmetry": max_asym,
+            "method": "RS analysis (Fridrich, Goljan & Du 2001)",
+            "estimated_rate": rate,
             "channels": channel_results,
         }
-
-        return is_suspicious, confidence, details
+        return rate > threshold, confidence, details
     except Exception as e:
         logging.debug(f"Error in RS analysis on {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
 
-def check_sample_pair_analysis(image_path):
-    """
-    Sample Pair Analysis (SPA) for LSB steganography detection.
 
-    Based on Dumitrescu & Wu 2003. Examines pairs of adjacent pixels
-    and estimates the LSB modification rate by analyzing how many
-    close-valued pairs exist. LSB embedding disrupts the natural
-    distribution of close pairs.
+def check_sample_pair_analysis(image_path, sensitivity='medium'):
+    """
+    Sample Pair Analysis (Dumitrescu, Wu & Wang 2003).
+
+    Counts adjacent pixel pairs by how their values relate to the LSB
+    structure (the X, Y and C0 trace sets) and solves the SPA quadratic
+    for the embedding rate. Like RS, it reads slightly high on natural
+    images, so the score is offset.
 
     Returns:
         (is_suspicious, confidence, details)
     """
     try:
-        with Image.open(image_path) as img:
-            if img.mode != 'RGB':
-                img = img.convert('RGB')
-            img_array = np.array(img)
-
-        channel_results = {}
-        estimated_rates = []
-
-        for c, name in enumerate(['red', 'green', 'blue']):
-            pixels = img_array[:, :, c].flatten().astype(np.int32)
-            n = len(pixels)
-            num_pairs = n // 2
-            if num_pairs == 0:
-                continue
-
-            pairs = pixels[:num_pairs * 2].reshape(num_pairs, 2)
-            diffs = np.abs(pairs[:, 1] - pairs[:, 0])
-
-            # Count close pairs (|diff| <= 1) — these are disrupted by LSB embedding
-            close_pairs = int(np.sum(diffs <= 1))
-            total_pairs = num_pairs
-
-            # Count pairs with specific diff values for rate estimation
-            diff_0 = int(np.sum(diffs == 0))
-            diff_1 = int(np.sum(diffs == 1))
-            diff_2 = int(np.sum(diffs == 2))
-
-            # SPA estimator: embedding rate p ≈ 1 - (close_pairs / expected_close)
-            # In a clean image, diff_0 ≈ diff_2 (symmetry around diff=1)
-            # LSB embedding breaks this: diff_0 decreases, diff_2 increases
-            if diff_0 + diff_2 > 0:
-                # Ratio should be ~1.0 for clean, deviates for stego
-                ratio = diff_0 / (diff_0 + diff_2) if (diff_0 + diff_2) > 0 else 0.5
-                # Estimated embedding rate: deviation from 0.5
-                est_rate = abs(ratio - 0.5) * 2  # Scale to 0-1
-            else:
-                ratio = 0.5
-                est_rate = 0.0
-
-            estimated_rates.append(est_rate)
-            channel_results[name] = {
-                'close_pairs': close_pairs,
-                'total_pairs': total_pairs,
-                'diff_0': diff_0,
-                'diff_1': diff_1,
-                'diff_2': diff_2,
-                'ratio': ratio,
-                'estimated_rate': est_rate,
-            }
-
-        if not estimated_rates:
-            return False, 0, {"error": "Image too small for SPA"}
-
-        max_rate = max(estimated_rates)
-        mean_rate = float(np.mean(estimated_rates))
-
-        # Threshold: estimated rate > 0.05 is suspicious
-        is_suspicious = mean_rate > 0.05
-        confidence = min(90, int(mean_rate * 300)) if is_suspicious else 0
-
+        arr = _load_rgb_array(image_path)
+        channel_results = {name: _spa_estimate(arr[:, :, c])
+                           for c, name in enumerate(['red', 'green', 'blue'])}
+        rate = float(np.median(list(channel_results.values())))
+        confidence = _rate_to_confidence(rate, offset=0.10, scale=0.05)
+        threshold = RATE_THRESHOLDS.get(sensitivity, 0.05) + 0.10
         details = {
-            "mean_estimated_rate": mean_rate,
-            "max_estimated_rate": max_rate,
+            "method": "Sample Pair Analysis (Dumitrescu, Wu & Wang 2003)",
+            "estimated_rate": rate,
             "channels": channel_results,
         }
-
-        return is_suspicious, confidence, details
+        return rate > threshold, confidence, details
     except Exception as e:
         logging.debug(f"Error in SPA on {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
 
+
+# ---------------------------------------------------------------------------
+# Known-tool signatures
+# ---------------------------------------------------------------------------
+# The statistical tests above estimate *whether* LSBs were replaced. These
+# look for the fixed structures that specific tools leave behind, which is a
+# yes/no question with a negligible false-positive rate.
+
+# Scatter-order probe: building the public (no-password) order needs one
+# index per channel value, so it is skipped above this many values.
+MAX_SCATTER_PROBE_VALUES = 8_000_000
+LSB_TEXT_MIN_RUN = 20       # printable bytes in a row (chance: ~0.37^20)
+LSB_TEXT_MIN_DISTINCT = 8   # rules out periodic bit patterns in flat areas
+_PAYLOAD_KINDS = {0: 'unencrypted text', 1: 'text behind the legacy XOR "encryption"',
+                  2: 'AES-GCM encrypted payload with a visible marker (pre-release format)',
+                  3: 'unencrypted file or compressed text'}
+
+
+def _printable_run(data):
+    """Length of the leading run of printable ASCII (tab/CR/LF allowed)."""
+    n = 0
+    for byte in data:
+        if 32 <= byte < 127 or byte in (9, 10, 13):
+            n += 1
+        else:
+            break
+    return n
+
+
+def _lsb_plane_text(rgb):
+    """Readable text at the start of the LSB plane, as naive LSB tools write it.
+
+    ``rgb`` is (rows, width, channels). Tries the usual channel orders and
+    both bit orders. Returns (description, preview) or None.
+    """
+    n_ch = rgb.shape[2]
+    flat = rgb.reshape(-1, n_ch)
+    layouts = {'RGB': [0, 1, 2], 'BGR': [2, 1, 0], 'R': [0], 'G': [1], 'B': [2]}
+    if n_ch == 4:
+        layouts.update({'RGBA': [0, 1, 2, 3], 'A': [3]})
+    best = None
+    for name, chans in layouts.items():
+        bits = (flat[:, chans] & 1).reshape(-1)[:1024]
+        bits = bits[:bits.size - bits.size % 8]
+        for order in ('big', 'little'):
+            data = np.packbits(bits, bitorder=order).tobytes()
+            run = _printable_run(data)
+            text = data[:run].decode('ascii')
+            if run >= LSB_TEXT_MIN_RUN and len(set(text)) >= LSB_TEXT_MIN_DISTINCT:
+                pass
+            elif not _length_prefixed(text, run == len(data)):
+                continue
+            if best is None or run > best[0]:
+                bit_order = 'most' if order == 'big' else 'least'
+                best = (run, f"readable text in the lowest bit of {name} ({bit_order} significant bit first)",
+                        ' '.join(text[:120].split()))
+    return (best[1], best[2]) if best else None
+
+
+def _length_prefixed(text, ran_to_end):
+    """``"<length>:<text>"``, the layout the Stegano library and its imitators use."""
+    head, sep, body = text.partition(':')
+    if not sep or not head.isdigit() or len(head) > 7 or not int(head):
+        return False
+    declared = int(head)
+    # Either the whole declared message is printable, or we ran out of
+    # bytes we read while it still was.
+    return len(body) >= min(declared, 8) and (len(body) >= declared or ran_to_end)
+
+
+def _open_header(read_bytes, magic):
+    """Parse a 2PAC open-format header; returns a description or None."""
+    import stego_payload as sp
+    try:
+        flag, length, _ = sp.parse_header(read_bytes(sp.HEADER_BYTES), magic)
+    except sp.PayloadError:
+        return None
+    kind = _PAYLOAD_KINDS.get(flag, f'unknown payload type {flag}')
+    return f"{kind}, {length:,} bytes"
+
+
+def check_tool_signatures(image_path):
+    """Look for the fixed marks specific steganography tools leave.
+
+    * 2PAC payloads hidden **without a password** (and all payloads from
+      older 2PAC versions): the ``2PAC`` / ``DPAC`` marker, for 1-4 bits per
+      channel, in sequential order and in the public scatter order.
+    * 2PAC reversible (RDH) images: the ``rdh_peak`` / ``rdh_zero`` chunks.
+    * Naive LSB tools: readable text at the start of the lowest bit plane.
+
+    A 2PAC payload hidden with a password has no marker and is not found
+    here; see ``check_dct_lattice`` and the statistical tests.
+    """
+    try:
+        found = []
+        preview = None
+        with Image.open(image_path) as img:
+            info = dict(getattr(img, 'info', {}) or {})
+            mode = img.mode
+            width, height = img.size
+
+            if 'rdh_peak' in info and 'rdh_zero' in info:
+                found.append("2PAC reversible data hiding: 'rdh_peak'/'rdh_zero' PNG chunks "
+                             "(the original image can be restored with '2pac extract --method rdh')")
+
+            # First rows, in the file's own channel layout (what 2PAC writes to).
+            rows = min(height, max(1, -(-2048 // max(1, width))))
+            native = np.asarray(img.crop((0, 0, width, rows)))
+            head = native if mode in ('RGB', 'RGBA') else np.asarray(
+                img.crop((0, 0, width, rows)).convert('RGB'))
+
+            full = None
+            n_values = width * height * len(mode)
+            if mode in ('RGB', 'RGBA') and n_values <= MAX_SCATTER_PROBE_VALUES:
+                full = np.asarray(img).reshape(-1)
+
+            dct_rows = None
+            if width >= 8 and height >= 8:
+                # Enough block rows for the header (3 bits per 8x8 block).
+                need = -(-17 * 8 // (3 * (width // 8)))
+                if need * 8 <= height:
+                    dct_rows = np.asarray(img.crop((0, 0, width, need * 8)).convert('RGB'))
+
+        try:
+            import stego_payload as sp
+            from steg_embedder import StegEmbedder
+            lsb = StegEmbedder()
+        except ImportError:                      # rat_finder used on its own
+            sp = lsb = None
+
+        if lsb is not None and mode in ('RGB', 'RGBA'):
+            flat = native.reshape(-1)
+            scatter_order = None
+            for k in (1, 2, 3, 4):
+                def read(n, values=flat, order=None, k=k):
+                    if values.size * k < n * 8:
+                        return b''
+                    return np.packbits(lsb._read_bits(values, order, n * 8, k)).tobytes()
+                what = _open_header(read, lsb.MAGIC_NUMBER)
+                if what:
+                    found.append(f"2PAC LSB payload, {k} bit(s)/channel: {what}")
+                if full is not None:
+                    if scatter_order is None:
+                        scatter_order = lsb._pixel_order(full.size, None, True)[:sp.HEADER_BYTES * 8]
+                    what = _open_header(lambda n: read(n, full, scatter_order), lsb.MAGIC_NUMBER)
+                    if what:
+                        found.append(f"2PAC LSB payload, {k} bit(s)/channel, scattered without a password: {what}")
+
+        if dct_rows is not None and sp is not None:
+            import dct_steg
+            by, bx = dct_rows.shape[0] // 8, dct_rows.shape[1] // 8
+            bits = dct_steg._bits_from_coeffs(dct_steg._read_coeffs(dct_rows, by, bx)).reshape(-1)
+            what = _open_header(lambda n: np.packbits(bits[:n * 8]).tobytes() if bits.size >= n * 8 else b'',
+                                dct_steg.MAGIC_NUMBER)
+            if what:
+                found.append(f"2PAC DCT payload: {what}")
+
+        text = _lsb_plane_text(head)
+        if text:
+            found.append(text[0])
+            preview = text[1]
+
+        details = {'signatures': found}
+        if preview:
+            details['lsb_text_preview'] = preview
+        if full is None and mode in ('RGB', 'RGBA') and n_values > MAX_SCATTER_PROBE_VALUES:
+            details['note'] = 'scatter-order probe skipped (image too large)'
+        return bool(found), 99.0 if found else 0.0, details
+    except Exception as e:
+        logging.debug(f"Error checking tool signatures in {image_path}: {str(e)}")
+        return False, 0, {"error": str(e)}
+
+
+# 2PAC's DCT mode moves three luminance coefficients per 8x8 block onto a
+# lattice (multiples of 12). Encrypting the payload hides what the bits say,
+# not that the coefficients sit on the lattice.
+DCT_LATTICE_TOLERANCE = 1.0     # "on the lattice": within this of a multiple of 12
+DCT_LATTICE_MAX_OFF = 0.35      # share of coefficients allowed outside it
+DCT_LATTICE_MAX_FAR = 0.02      # share allowed beyond the embedder's own margin (3.0)
+DCT_LATTICE_MIN_COEFFS = 16     # non-zero coefficients needed per position
+DCT_LATTICE_ONES_RANGE = (0.35, 0.65)
+
+
+def check_dct_lattice(image_path):
+    """Detect 2PAC DCT-mode payloads, with or without a password.
+
+    Photos have no reason to keep these coefficients on multiples of 12, so
+    a run of blocks from the top of the image where nearly all non-zero ones
+    do is the embedder's footprint. Two things keep ordinary JPEGs out:
+
+    * each of the three coefficient positions must pass by itself. A JPEG
+      quantised with step 11-13 at one position has other steps at the
+      others (standard tables never give 12 at all three);
+    * the bits read back must look like data (about half ones). A smooth
+      JPEG that did use step 12 everywhere would give mostly zeros.
+
+    Measured on 4,550 clean JPEGs (10 photos x quality 10-100, also
+    re-saved at 85-98): no false positives. Detection holds for PNG output
+    and usually survives a JPEG re-save; it is not a general JPEG-domain
+    steganalyser (F5, J-UNIWARD etc. leave no such lattice).
+    """
+    try:
+        import dct_steg
+    except ImportError:
+        return False, 0, {"error": "dct_steg module not available"}
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            rows = min(height, max(8, MAX_ANALYSIS_PIXELS // max(1, width)))
+            rows -= rows % 8
+            if width < 8 or rows < 8:
+                return False, 0, {"error": "image too small"}
+            # Rows only: the payload runs block by block across the full width.
+            rgb = np.asarray(img.crop((0, 0, width, rows)).convert('RGB'))
+
+        half = dct_steg._HALF
+        by, bx = rgb.shape[0] // 8, rgb.shape[1] // 8
+        coeffs = dct_steg._read_coeffs(rgb, by, bx)
+        index = np.round(coeffs / half)
+        off = np.abs(coeffs - index * half)
+        nonzero = index != 0
+
+        seen = np.cumsum(nonzero, axis=0)
+        loose = np.cumsum(nonzero & (off > DCT_LATTICE_TOLERANCE), axis=0)
+        far = np.cumsum(nonzero & (off > 3.0), axis=0)
+        ok = ((seen >= DCT_LATTICE_MIN_COEFFS)
+              & (loose <= DCT_LATTICE_MAX_OFF * seen)
+              & (far <= DCT_LATTICE_MAX_FAR * seen)).all(axis=1)
+        details = {"blocks_on_lattice": 0, "blocks_examined": int(by * bx)}
+        if not ok.any():
+            return False, 0, details
+
+        # A payload is about half ones. Past its end the bits fall back to
+        # the image's own (mostly zero), so look for the longest stretch
+        # from the top that still reads like data.
+        ones = np.cumsum((index.astype(np.int64) & 1).sum(axis=1)) / (
+            coeffs.shape[1] * np.arange(1, by * bx + 1))
+        data_like = ok & (ones >= DCT_LATTICE_ONES_RANGE[0]) & (ones <= DCT_LATTICE_ONES_RANGE[1])
+        details["blocks_on_lattice"] = int(np.nonzero(ok)[0][-1]) + 1
+        if not data_like.any():
+            details["note"] = "coefficients sit on the lattice but do not look like data"
+            return False, 0, details
+
+        run = int(np.nonzero(data_like)[0][-1]) + 1
+        details.update({
+            "payload_blocks": run,
+            "ones_fraction": round(float(ones[run - 1]), 3),
+            "estimated_payload_bytes": run * coeffs.shape[1] // 8,
+        })
+        return True, 95.0, details
+    except Exception as e:
+        logging.debug(f"Error in DCT lattice check for {image_path}: {str(e)}")
+        return False, 0, {"error": str(e)}
+
+
+# Detectors whose score can on its own make an image suspicious.
+STRONG_SIGNALS = ('weighted_stego_analysis', 'lsb_analysis', 'trailing_data_analysis',
+                  'tool_signature_analysis', 'dct_lattice_analysis')
+# Corroborating structural estimators (biased on natural images).
+STRUCTURAL_SIGNALS = ('rs_analysis', 'sample_pair_analysis')
+# Heuristics: shown to the user but only nudge the overall score.
+HEURISTIC_SIGNALS = ('histogram_analysis', 'visual_noise_analysis', 'file_size_analysis',
+                     'metadata_analysis', 'ela_analysis')
+
+
 def analyze_image(image_path, sensitivity='medium'):
     """
-    Perform comprehensive steganography detection on an image.
-    
-    Args:
-        image_path: Path to the image
-        sensitivity: 'low', 'medium', or 'high'
-        
+    Run every detector on one image.
+
+    ``sensitivity``: 'high' flags smaller payloads (more detections, more
+    false positives), 'low' only flags strong evidence.
+
+    Verdict: suspicious when a strong detector fires at this sensitivity
+    (the WS payload estimate, the chi-square attack, appended data, a known
+    tool's signature, or the 2PAC DCT lattice).
+    Score: the strongest signal. RS/SPA count at half weight and the older
+    heuristics at 0.3, because they misfire on ordinary photos.
+
     Returns:
         (is_suspicious, overall_confidence, detection_details)
     """
-    # Set threshold based on sensitivity
-    thresholds = {
-        'low': 0.01,      # More likely to find steganography but more false positives
-        'medium': 0.03,   # Balanced detection
-        'high': 0.05      # Fewer false positives but might miss some steganography
-    }
-    
-    confidence_required = {
-        'low': 60,       # Lower bar for detection
-        'medium': 70,    # Moderate confidence required
-        'high': 80       # High confidence required to report
-    }
-    
-    threshold = thresholds.get(sensitivity, 0.03)
-    min_confidence = confidence_required.get(sensitivity, 70)
-    
+    if sensitivity not in RATE_THRESHOLDS:
+        sensitivity = 'medium'
+
     try:
-        results = {}
-        
-        # Run all detection methods
-        lsb_result = check_lsb_anomalies(image_path, threshold)
-        results['lsb_analysis'] = {
-            'suspicious': lsb_result[0],
-            'confidence': lsb_result[1],
-            'details': lsb_result[2]
+        checks = {
+            'weighted_stego_analysis': lambda: check_weighted_stego(image_path, sensitivity),
+            'lsb_analysis': lambda: check_lsb_anomalies(image_path, sensitivity=sensitivity),
+            'rs_analysis': lambda: check_rs_analysis(image_path, sensitivity),
+            'sample_pair_analysis': lambda: check_sample_pair_analysis(image_path, sensitivity),
+            'trailing_data_analysis': lambda: check_trailing_data(image_path),
+            'tool_signature_analysis': lambda: check_tool_signatures(image_path),
+            'dct_lattice_analysis': lambda: check_dct_lattice(image_path),
+            'metadata_analysis': lambda: check_metadata_anomalies(image_path),
+            'file_size_analysis': lambda: check_file_size_anomalies(image_path),
+            'visual_noise_analysis': lambda: check_visual_noise_anomalies(image_path),
+            'histogram_analysis': lambda: check_histogram_anomalies(image_path),
         }
-        
-        size_result = check_file_size_anomalies(image_path)
-        results['file_size_analysis'] = {
-            'suspicious': size_result[0],
-            'confidence': size_result[1],
-            'details': size_result[2]
-        }
-        
-        metadata_result = check_metadata_anomalies(image_path)
-        results['metadata_analysis'] = {
-            'suspicious': metadata_result[0],
-            'confidence': metadata_result[1],
-            'details': metadata_result[2]
-        }
-
-        trailing_result = check_trailing_data(image_path)
-        results['trailing_data_analysis'] = {
-            'suspicious': trailing_result[0],
-            'confidence': trailing_result[1],
-            'details': trailing_result[2]
-        }
-
-        noise_result = check_visual_noise_anomalies(image_path)
-        results['visual_noise_analysis'] = {
-            'suspicious': noise_result[0],
-            'confidence': noise_result[1],
-            'details': noise_result[2]
-        }
-        
-        # Add the new histogram analysis
-        histogram_result = check_histogram_anomalies(image_path)
-        results['histogram_analysis'] = {
-            'suspicious': histogram_result[0],
-            'confidence': histogram_result[1],
-            'details': histogram_result[2]
-        }
-
-        # RS Analysis — detects LSB embedding via regular/singular group asymmetry
-        rs_result = check_rs_analysis(image_path)
-        results['rs_analysis'] = {
-            'suspicious': rs_result[0],
-            'confidence': rs_result[1],
-            'details': rs_result[2]
-        }
-
-        # Sample Pair Analysis — estimates LSB modification rate
-        spa_result = check_sample_pair_analysis(image_path)
-        results['sample_pair_analysis'] = {
-            'suspicious': spa_result[0],
-            'confidence': spa_result[1],
-            'details': spa_result[2]
-        }
-        
-        # Add Error Level Analysis (ELA) for JPEG images
         if image_path.lower().endswith(('.jpg', '.jpeg', '.jfif')):
-            ela_result = perform_ela_analysis(image_path)
-            results['ela_analysis'] = {
-                'suspicious': ela_result[0],
-                'confidence': ela_result[1],
-                'details': ela_result[2]
+            checks['ela_analysis'] = lambda: perform_ela_analysis(image_path)
+
+        results = {}
+        for key, run in checks.items():
+            suspicious, confidence, details = run()
+            if isinstance(details, dict):
+                # Keep details JSON-friendly: drop image arrays (e.g. the ELA map)
+                details = {k: v for k, v in details.items() if not isinstance(v, np.ndarray)}
+            results[key] = {
+                'suspicious': bool(suspicious),
+                'confidence': float(confidence),
+                'details': details,
             }
-        
-        # Calculate overall confidence
-        # Weight the different tests (9 techniques, normalized at runtime)
-        weights = {
-            'lsb_analysis': 0.20,           # LSB chi-squared
-            'rs_analysis': 0.15,            # RS group asymmetry
-            'sample_pair_analysis': 0.10,   # SPA modification rate
-            'histogram_analysis': 0.15,     # Histogram comb patterns
-            'file_size_analysis': 0.05,     # Size anomalies
-            'metadata_analysis': 0.05,      # Metadata markers
-            'trailing_data_analysis': 0.10, # Data after EOF
-            'visual_noise_analysis': 0.10,  # Channel noise imbalance
-            'ela_analysis': 0.15            # Error Level Analysis (JPEG)
-        }
-        
-        # Only include weights for methods that were actually run
-        used_weights = {k: v for k, v in weights.items() if k in results}
-        
-        # Normalize the weights to ensure they sum to 1.0
-        weight_sum = sum(used_weights.values())
-        if weight_sum > 0:
-            used_weights = {k: v/weight_sum for k, v in used_weights.items()}
-        
-        # Calculate weighted confidence
-        overall_confidence = sum(
-            results[key]['confidence'] * used_weights[key] for key in used_weights
+
+        def best(keys):
+            return max((results[k]['confidence'] for k in keys if k in results), default=0.0)
+
+        overall_confidence = max(
+            best(STRONG_SIGNALS),
+            0.5 * best(STRUCTURAL_SIGNALS),
+            0.3 * best(HEURISTIC_SIGNALS),
         )
-        
-        # Determine if image is suspicious overall
-        is_suspicious = overall_confidence >= min_confidence
-        
-        return is_suspicious, overall_confidence, results
+        # The verdict comes from the sensitivity-aware strong detectors only;
+        # the others shape the score but can't flag an image by themselves.
+        is_suspicious = any(results[k]['suspicious'] for k in STRONG_SIGNALS if k in results)
+        return is_suspicious, float(overall_confidence), results
     except Exception as e:
         logging.debug(f"Error analyzing {image_path}: {str(e)}")
         return False, 0, {"error": str(e)}
+
 
 def process_file(args):
     """Process a single image file."""
@@ -917,6 +1187,10 @@ def create_visual_report(image_path, confidence, details, output_dir):
         output_dir: Directory to save report
     """
     try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+
         # Create output directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
         
@@ -945,8 +1219,10 @@ def create_visual_report(image_path, confidence, details, output_dir):
             
             # ELA visualization (NEW)
             if 'ela_analysis' in details and 'details' in details['ela_analysis']:
-                ela_data = details['ela_analysis']['details']
-                if 'diff_image' in ela_data and not isinstance(ela_data.get('error', ''), str):
+                ela_data = dict(details['ela_analysis']['details'])
+                if 'diff_image' not in ela_data and 'error' not in ela_data:
+                    ela_data.update(perform_ela_analysis(image_path)[2])
+                if 'diff_image' in ela_data and 'error' not in ela_data:
                     # Display the ELA image
                     axs[0, 2].imshow(ela_data['diff_image'])
                     axs[0, 2].set_title("Error Level Analysis (ELA)")
@@ -1242,7 +1518,7 @@ def main():
         sys.exit(0)
     
     parser = argparse.ArgumentParser(
-        description='RAT Finder: Steganography Detection Tool (v0.2.0)',
+        description='RAT Finder: Steganography Detection Tool (v0.3.0)',
         epilog='Part of the 2PAC toolkit - Created by Richard Young'
     )
     
