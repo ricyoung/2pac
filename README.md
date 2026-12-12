@@ -17,7 +17,7 @@ license: mit
 
 You want to put data in - use **2PAC**. You want to catch a RAT - use **RAT Finder**.
 
-**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - includes a web UI and an interactive **CLI Builder** that generates copy-paste commands.
+**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - a live demo that hides your message in a photo and shows every pixel that changed, plus every tool below in the browser and a builder for copy-paste commands.
 
 ```
 pip install -r requirements.txt
@@ -44,6 +44,7 @@ python ratfinder.py check broken.jpg --check-visual
 |---|---|---|---|
 | **LSB** | Overwrites the least significant bit(s) of pixel values; invisible to the eye | ~375 KB per megapixel | PNG only |
 | **LSB matching** (`--matching`) | Nudges a pixel ±1 instead of overwriting its bit. Same extraction, but the statistical fingerprint RAT Finder looks for is gone | ~375 KB per megapixel | PNG only |
+| **Adaptive** (`--adaptive`) | Scores every pixel (HILL cost map), then uses syndrome-trellis codes to make the fewest ±1 changes it can, in texture and noise rather than smooth areas. Needs a password | ~187 KB per megapixel | PNG only |
 | **LSB + Scatter** (`--scatter`) | Spreads the bits over the whole image. With a password the order comes from the password and a random per-image salt | Same as LSB | PNG only |
 | **RDH** (`--rdh`) | Reversible data hiding via histogram shifting; original image perfectly restored. Not covert: the PNG carries the values needed to undo it | Low (depends on histogram peak) | PNG only |
 | **DCT** (`--dct`) | Quantization index modulation of mid-frequency luminance DCT coefficients on JPEG's 8×8 grid | ~1.5 KB per megapixel | PNG, and JPEG re-save at quality ~95 |
@@ -64,6 +65,10 @@ python 2pac.py hide --image photo.png --file report.pdf --password --output out.
 
 # LSB matching: invisible to RS / SPA / WS / chi-square detectors
 python 2pac.py hide --image photo.png --data "secret" --matching --output out.png
+
+# Adaptive: fewest changes, placed where they hide best (password required)
+python 2pac.py hide --image photo.png --data "secret" --password --adaptive --output out.png
+python 2pac.py extract --image out.png --password --adaptive
 
 # Scattered over the whole image
 python 2pac.py hide --image photo.png --data "secret" --password --scatter --output out.png
@@ -95,7 +100,7 @@ After `pip install .` the same commands are available as `2pac ...` and `ratfind
 - Passwords use **AES-256-GCM** with an **Argon2id**-derived key (RFC 9106 parameters). A wrong password is reported as wrong instead of returning garbage, and tampering is detected. Encryption adds 52 bytes
 - **With a password, nothing marks the image as carrying a payload.** There is no marker: the length is encrypted too, and everything written to the image is a random salt or ciphertext. Without the password the hidden bits cannot be told from noise by reading them. With `--scatter` the pixel order is derived from the password and the per-image salt, so it differs for every image and cannot be precomputed
 - **Without a password, a payload is not protected at all.** It starts with a fixed `2PAC` marker, and anyone with this tool can find it and read it. RAT Finder identifies such images by that marker
-- **What a password does not hide:** how the pixels were changed. Plain LSB replacement is still measurable by statistics (see below), DCT mode leaves its coefficients on a recognisable lattice, and RDH images carry `rdh_peak`/`rdh_zero` PNG chunks. For an image nobody should suspect, use a password with `--matching`
+- **What a password does not hide:** how the pixels were changed. Plain LSB replacement is still measurable by statistics (see below), DCT mode leaves its coefficients on a recognisable lattice, and RDH images carry `rdh_peak`/`rdh_zero` PNG chunks. For an image nobody should suspect, use `--adaptive` (always with a password), or a password with `--matching` when you need the extra room
 - `--password VALUE` still works, but the value is visible in shell history and to other users of the machine through the process list
 - If you give a password and the image holds an **unencrypted** payload, extraction refuses it: anyone can write an unencrypted payload, so it must not pass as one protected by your password
 - Text and files are compressed (zlib) when that makes them smaller. Extraction refuses to expand a payload beyond 64 MB
@@ -103,7 +108,7 @@ After `pip install .` the same commands are available as `2pac ...` and `ratfind
 - **Older images:** images made with earlier versions of 2PAC (XOR "encryption", fixed scatter order) still extract. XOR-protected text is shown with a warning, because that scheme is weak and cannot detect tampering. `2pac upgrade` re-hides such an image in the current format and overwrites the old payload
 - 1–4 bits per channel: 1 is invisible, 4 gives more capacity but is visible in smooth areas
 - A 1000×1000 image with 1 bit/channel hides ~375 KB
-- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching defeats all four structural detectors on photographs
+- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching and adaptive mode defeat all four structural detectors on photographs. Neither has been tested against machine-learning steganalysers, which are the real threat to ±1 embedding: keep the payload small relative to the image
 
 What does 375 KB of text look like?
 
@@ -193,6 +198,8 @@ A 1000×1000 image can hide ~375 KB of text this way.
 
 **DCT mode** works in the frequency domain instead. Each 8×8 block (JPEG's own grid) of the image's luminance is transformed with the DCT. Three mid-frequency coefficients are then snapped to a lattice whose even points mean 0 and odd points mean 1 (quantization index modulation). The change is applied equally to R, G and B, so only brightness changes. After rounding, every bit is read back and corrected, so extraction is exact. The wide lattice spacing means the data survives a JPEG re-save at quality ~95. The cost is capacity (3 bits per 64 pixels) and a slightly larger change (PSNR ~44 dB at full capacity).
 
+**Adaptive mode** is the approach research steganography has used since HUGO (2010), in two parts. A *cost map* says how risky it is to change each value: 2PAC uses HILL (Li, Wang, Huang and Li, 2014), which is cheap in texture and noise and expensive in smooth areas such as sky. *Syndrome-trellis codes* (Filler, Judas and Fridrich, 2011) then choose a set of ±1 changes that carries the message at close to the lowest total cost. The message is read back as parity checks over the pixels, in an order that comes from the password, so the receiver does not need to know which pixels were changed or what the costs were. Measured on three test photographs against LSB matching with the same message: about half as many changed values, and at low and medium payloads 1–6% of them in the smoother half of the image instead of 50%. The code is implemented in numpy in `adaptive_steg.py` (constraint height 7; a batched Viterbi search over independent 256-bit chunks, about a million cover values per second), and a unit test checks it against brute force on small inputs.
+
 **LSB matching** writes the same bits as LSB, but when a pixel's last bit is wrong it adds or subtracts 1 at random instead of flipping the bit. Flipping always swaps 2k↔2k+1, which is exactly the fingerprint the chi-square, RS, SPA and WS detectors measure; ±1 changes don't leave it.
 
 ---
@@ -201,7 +208,7 @@ A 1000×1000 image can hide ~375 KB of text this way.
 
 ### Option 1: Web UI (no install)
 
-Go to [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.space) - hide data, catch rats, check images, and build CLI commands right in your browser.
+Go to [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.space) - hide data, catch rats, check images, and build CLI commands right in your browser. The Space is `app.py` from this repository; `docs/huggingface_setup.md` explains how it is deployed.
 
 ### Option 2: Local install
 
@@ -233,6 +240,7 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── twopac_cli.py           # The 2pac command
 ├── stego_payload.py        # Payload format: AES-256-GCM/Argon2id, files, compression
 ├── steg_embedder.py        # LSB engine (replacement or matching, optional scattering)
+├── adaptive_steg.py        # Content-adaptive engine (HILL costs + syndrome-trellis codes)
 ├── rdh_embedder.py         # Reversible data hiding engine (histogram shifting)
 ├── dct_steg.py             # DCT/QIM engine (JPEG-robust)
 ├── rat_finder.py           # Detection: WS, chi-square, RS, SPA, tool signatures, DCT lattice
@@ -255,22 +263,21 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ### Advanced Steganography Methods
 
-2PAC currently implements LSB replacement, LSB matching, RDH and DCT/QIM embedding. Several more sophisticated approaches exist that could be added:
+2PAC implements LSB replacement, LSB matching, content-adaptive embedding (HILL costs with syndrome-trellis codes), RDH and DCT/QIM embedding. What the current research literature offers beyond that, and what stands in the way of adding it:
 
 | Method | How it works | Advantage |
 |---|---|---|
-| **Adaptive steganography** | Embeds more data in noisy/complex regions (edges, textures) and less in smooth areas (sky, walls). Uses visual saliency models to decide where to hide bits. | Much harder to detect - changes are concentrated where the human eye and statistical tests expect variation. |
-| **Matrix embedding (F5-style)** | Uses Hamming codes to minimize the number of pixel changes needed for a given payload. Instead of flipping one bit per data bit, it finds the optimal set of changes. | Fewer modifications means less statistical evidence for detectors. Can embed the same data with ~30% fewer changes. |
+| **Better cost maps** | Adaptive mode uses HILL. MiPOD (2016) derives costs from a statistical model of the image noise instead of a filter, and S-UNIWARD (2014) uses wavelet residuals. Either would slot into `hill_costs()` without changing the format. | Somewhat harder to detect at the same payload. The gain over HILL is modest, and measuring it needs a steganalysis benchmark this project does not have. |
+| **Adaptive embedding inside JPEG files** | J-UNIWARD and UERD apply the same cost-plus-code idea to the quantised DCT coefficients stored in a JPEG, and newer work makes the result survive recompression (errorless and lattice-based robust schemes, 2023 to 2025). | Works on the format most photos are actually shared in. It needs read/write access to JPEG coefficients, which Pillow does not expose; it would take a dependency such as `jpeglib`. |
 | **Spread spectrum** | Spreads the hidden signal across the entire image using a pseudo-random noise sequence keyed to a password. The signal is below the noise floor of the image. | Extremely resistant to detection and partially survives lossy compression, cropping, and resizing. Used in digital watermarking. |
 | **Palette-based (GIF/PNG-8)** | For indexed-color images, reorders the color palette or modifies palette entries. The pixel indices don't change - only the color table does. | Works on formats that LSB can't touch. Invisible because the displayed image is identical. |
 | **Wavelet-domain embedding** | Operates on wavelet coefficients instead of DCT blocks. Wavelet transforms capture both frequency and spatial information simultaneously. | Better capacity than DCT with similar detectability. Used in JPEG 2000 and some watermarking standards. |
 | **Deep learning steganography** | Neural networks trained as encoder/decoder pairs. The encoder learns to produce stego images that are visually and statistically indistinguishable from clean images. | Potentially resistant to all known statistical detectors because the network learns to evade them during training. Still an active research area. |
-| **Generative steganography** | Instead of modifying an existing image, generates an entirely new image that contains the hidden data. The image never existed before - there's no "original" to compare against. | Eliminates the embedding-detection arms race entirely. Forensic tools that look for modifications find nothing because the image was born with the data inside it. |
+| **Generative, provably secure steganography** | Hides data in the random choices a generative model makes while producing text or an image: Meteor (2021), Discop (2023), minimum entropy coupling (ICLR 2023), SparSamp (2025), and schemes built on latent diffusion models. | Can be provably undetectable, because the output follows the model's own distribution exactly. Both sides must run the same model, so it cannot hide anything in a photo you already have, and it does not fit a CPU-only tool. |
 
 ### Detection Improvements
 
 - **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) catch LSB matching and adaptive/JPEG-domain embedding that structural tests miss. They need a labelled corpus of tens of thousands of photos to train and validate, which is why none ships here yet
-- **Syndrome-trellis coding (STC)** - The modern way to minimise embedding changes, used by HUGO/WOW/S-UNIWARD
 - **Calibration-based analysis** - Compare the image against a recalibrated version to detect subtle manipulation
 - **Compression-resilient detection** - Methods that still detect steganography even after the image has been re-compressed or resized
 

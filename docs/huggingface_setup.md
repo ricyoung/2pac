@@ -32,7 +32,25 @@ versions CI tested. When Dependabot proposes a Gradio update, change
 
 Optional Space variables (Settings → Variables and secrets):
 `TWOPAC_MAX_FILE_MB` (default 25) and `TWOPAC_MAX_PIXELS` (default
-25,000,000) set the upload limits.
+25,000,000) set the upload limits. `TWOPAC_MAX_ADAPTIVE_PIXELS` (default
+6,000,000) is the separate, lower limit for adaptive hiding, which does more
+work per pixel.
+
+## How the page is styled
+
+The look lives at the end of `app.py`: `theme` (colours and fonts as Gradio
+theme variables, with light and dark values), `APP_CSS` (the header, the
+numbered frames, verdict banners and tables) and `APP_HEAD`. They are passed
+to `demo.launch()`, which is where Gradio 6 takes them.
+
+The page uses three typefaces from Google Fonts (Barlow Condensed, IBM Plex
+Sans, IBM Plex Mono), so a visitor's browser makes requests to
+`fonts.googleapis.com` and `fonts.gstatic.com`. If they are blocked the page
+falls back to system fonts and still works. To avoid the third-party request
+altogether, remove `APP_HEAD` and the `GoogleFont` entries in `theme`.
+
+The first tab's demo is computed once when the app starts (`_HERO`), so the
+page opens with the three frames already filled in.
 
 ## The deploy token
 
