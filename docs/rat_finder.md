@@ -4,7 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-0.2.0-red.svg)
 ![Python](https://img.shields.io/badge/python-3.6%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-OpenRAIL--S-green)
 
 **"Finding what's hidden in plain sight" - Part of the 2PAC toolkit**
 
@@ -385,7 +385,7 @@ RAT Finder is designed to complement the 2PAC image corruption detection toolkit
 
 ## 📝 License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project is released under the 2PAC OpenRAIL-S License: free to use, change and share, but not for the harmful uses listed in the [LICENSE](../LICENSE) file.
 
 ## 👨‍💻 Author
 

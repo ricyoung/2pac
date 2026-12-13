@@ -8,7 +8,7 @@ sdk_version: 6.33.0
 app_file: app.py
 python_version: 3.11
 pinned: false
-license: mit
+license: openrail
 ---
 
 # 2PAC + RAT Finder
@@ -289,9 +289,25 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ---
 
+## License
+
+2PAC and RAT Finder are released under the [2PAC OpenRAIL-S License](LICENSE). It follows the
+OpenRAIL model: you may use, change and share the code, including commercially, and in return
+you agree not to use it for the harmful purposes listed in Attachment A of the license. Anyone
+you pass the code or a modified version to is bound by the same list.
+
+The banned uses are written for this kind of tool: hiding abuse material, malware or stolen
+data; planting hidden data to frame someone; stalking or covert tracking; and treating a
+detector's verdict as the only basis for a decision about a person. Security research,
+forensics, teaching and private communication are not restricted.
+
+Because it restricts use, this is not an open-source license as the Open Source Initiative
+defines the term. Version 2.0.0 and earlier were labelled MIT; this license applies from
+version 2.0.1.
+
 ## About
 
-Created by [Richard Young](https://github.com/ricyoung), University of Nevada, Las Vegas | [CV](https://cv.deepneuro.ai) | [DeepNeuro.AI](https://deepneuro.ai)
+Created by [Richard J. Young](https://github.com/ricyoung), University of Nevada, Las Vegas | [CV](https://cv.deepneuro.ai) | [DeepNeuro.AI](https://deepneuro.ai) | [richard@deepneuro.ai](mailto:richard@deepneuro.ai)
 
 To cite this software, use the "Cite this repository" button on GitHub (it reads `CITATION.cff`).
 

@@ -68,3 +68,20 @@ def test_runtime_dependencies_match_requirements():
     declared = {re.split(r'[<>=!~ ]', d)[0].lower() for d in project['dependencies']}
     declared |= {re.split(r'[<>=!~ ]', d)[0].lower() for d in project['optional-dependencies']['web']}
     assert declared == set(_pins('requirements.txt'))
+
+
+def test_license_is_declared_the_same_everywhere():
+    text = _read('LICENSE')
+    assert text.startswith('2PAC OpenRAIL-S License')
+    assert 'Attachment A' in text and 'Use Restrictions' in text
+
+    with open(os.path.join(ROOT, 'pyproject.toml'), 'rb') as f:
+        project = tomllib.load(f)['project']
+    assert project['license'] == 'LicenseRef-2PAC-OpenRAIL-S'
+    assert project['license-files'] == ['LICENSE']       # ships inside the package
+
+    # What the Hugging Face Space shows next to the app.
+    assert re.search(r'^license:\s*openrail\s*$', _read('README.md'), re.M)
+    assert 'blob/main/LICENSE' in _read('CITATION.cff')
+    for name in ('README.md', 'docs/rat_finder.md'):
+        assert 'MIT License' not in _read(name)
