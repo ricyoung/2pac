@@ -828,6 +828,8 @@ def check_sample_pair_analysis(image_path, sensitivity='medium'):
 
 # Scatter-order probe: building the public (no-password) order needs one
 # index per channel value, so it is skipped above this many values.
+# Modes 2PAC hides in without converting (steg_embedder.NATIVE_MODES).
+NATIVE_MODES = ('L', 'RGB', 'RGBA')
 MAX_SCATTER_PROBE_VALUES = 8_000_000
 LSB_TEXT_MIN_RUN = 20       # printable bytes in a row (chance: ~0.37^20)
 LSB_TEXT_MIN_DISTINCT = 8   # rules out periodic bit patterns in flat areas
@@ -931,7 +933,7 @@ def check_tool_signatures(image_path):
 
             full = None
             n_values = width * height * len(mode)
-            if mode in ('RGB', 'RGBA') and n_values <= MAX_SCATTER_PROBE_VALUES:
+            if mode in NATIVE_MODES and n_values <= MAX_SCATTER_PROBE_VALUES:
                 full = np.asarray(img).reshape(-1)
 
             dct_rows = None
@@ -948,7 +950,7 @@ def check_tool_signatures(image_path):
         except ImportError:                      # rat_finder used on its own
             sp = lsb = None
 
-        if lsb is not None and mode in ('RGB', 'RGBA'):
+        if lsb is not None and mode in NATIVE_MODES:
             flat = native.reshape(-1)
             scatter_order = None
             for k in (1, 2, 3, 4):
@@ -983,7 +985,7 @@ def check_tool_signatures(image_path):
         details = {'signatures': found}
         if preview:
             details['lsb_text_preview'] = preview
-        if full is None and mode in ('RGB', 'RGBA') and n_values > MAX_SCATTER_PROBE_VALUES:
+        if full is None and mode in NATIVE_MODES and n_values > MAX_SCATTER_PROBE_VALUES:
             details['note'] = 'scatter-order probe skipped (image too large)'
         return bool(found), 99.0 if found else 0.0, details
     except Exception as e:

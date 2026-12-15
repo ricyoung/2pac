@@ -41,6 +41,7 @@ from PIL import Image
 from scipy.ndimage import convolve, uniform_filter
 
 import stego_payload as sp
+from steg_embedder import NATIVE_MODES
 
 MAGIC_NUMBER = b'APAC'      # bound into the encryption, never written to the image
 
@@ -63,10 +64,12 @@ _KB = np.array([[-1, 2, -1], [2, -4, 2], [-1, 2, -1]], dtype=np.float64)
 # ----------------------------------------------------------------------
 
 def hill_costs(pixels: np.ndarray) -> np.ndarray:
-    """Cost of changing each value by ±1; same shape as ``pixels`` (H, W, C).
+    """Cost of changing each value by ±1; same shape as ``pixels`` (H, W, C) or (H, W).
 
     Each channel is treated as its own greyscale image.
     """
+    if pixels.ndim == 2:
+        return hill_costs(pixels[:, :, None])[:, :, 0]
     plane = pixels.astype(np.float64)
     residual = np.abs(convolve(plane, _KB[:, :, None], mode='reflect'))
     texture = uniform_filter(residual, size=(3, 3, 1), mode='reflect')
@@ -234,8 +237,8 @@ class AdaptiveStegEmbedder:
         About half of plain LSB capacity: the code needs at least two cover
         values per message bit. It works best well below that.
         """
-        if image.mode not in ('RGB', 'RGBA'):
-            raise ValueError(f"Unsupported image mode: {image.mode}. Use RGB or RGBA.")
+        if image.mode not in NATIVE_MODES:
+            raise ValueError(f"Unsupported image mode: {image.mode}. Use greyscale, RGB or RGBA.")
         body = max(0, self._cover_values(image) // (MIN_WIDTH * CHUNK_BITS)) * CHUNK_BITS // 8
         capacity = max(0, body + sp.KEYED_SALT + sp.KEYED_HEADER - sp.HEADER_BYTES) if body else 0
         self.last_capacity = capacity
@@ -263,7 +266,7 @@ class AdaptiveStegEmbedder:
                 return False, ("Adaptive mode needs a password: the pixel order that makes it "
                                "hard to find is derived from it"), {}
             with Image.open(image_path) as src:
-                img = src if src.mode in ('RGB', 'RGBA') else src.convert('RGB')
+                img = src if src.mode in NATIVE_MODES else src.convert('RGB')
                 img.load()
 
             payload = sp.as_payload(data)

@@ -21,6 +21,9 @@ from PIL import Image
 
 import stego_payload as sp
 
+# Modes hidden in as they are; anything else (palette, 16-bit, CMYK) becomes RGB.
+NATIVE_MODES = ('L', 'RGB', 'RGBA')
+
 
 class StegEmbedder:
     """LSB (Least Significant Bit) steganography."""
@@ -42,8 +45,8 @@ class StegEmbedder:
         ``stego_payload.encoded_size`` gives what a payload needs; a password
         adds a few dozen bytes of encryption overhead.
         """
-        if image.mode not in ('RGB', 'RGBA'):
-            raise ValueError(f"Unsupported image mode: {image.mode}. Use RGB or RGBA.")
+        if image.mode not in NATIVE_MODES:
+            raise ValueError(f"Unsupported image mode: {image.mode}. Use greyscale, RGB or RGBA.")
         width, height = image.size
         total_bits = width * height * len(image.mode) * bits_per_channel
         capacity = max(0, (total_bits - sp.HEADER_BITS) // 8)
@@ -169,7 +172,7 @@ class StegEmbedder:
                 return False, "LSB matching is only supported with 1 bit per channel", {}
 
             with Image.open(image_path) as src:
-                img = src if src.mode in ('RGB', 'RGBA') else src.convert('RGB')
+                img = src if src.mode in NATIVE_MODES else src.convert('RGB')
                 img.load()
 
             payload = sp.as_payload(data)
@@ -304,7 +307,7 @@ class StegEmbedder:
         scatter order.
         """
         with Image.open(image_path) as src:
-            img = src if src.mode in ('RGB', 'RGBA') else src.convert('RGB')
+            img = src if src.mode in NATIVE_MODES else src.convert('RGB')
             img_array = np.array(img, dtype=np.uint8)
         flat = img_array.reshape(-1)
         k = bits_per_channel
