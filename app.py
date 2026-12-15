@@ -747,8 +747,8 @@ def hide_jpeg_adaptive(image, secret_text, password, file_obj=None):
             f"- **Changed:** {stats['coefficients_changed']:,} JPEG coefficients, "
             f"{stats['bits_per_change']} hidden bits for each\n"
             f"- **Room used:** {stats['utilization']}\n\n"
-            f"Your photo was first saved as a JPEG at quality {JPEG_QUALITY}; the left "
-            "picture is that JPEG. **Download the .jpg file below.** It is the only copy "
+            f"Your photo was first saved as a JPEG at quality {JPEG_QUALITY}, and the data "
+            "hidden in that JPEG. **Download the .jpg file above.** It is the only copy "
             "that carries the data: the preview pictures are re-encoded for display, and "
             "re-saving or resizing the JPEG erases the message."
         )
@@ -1207,8 +1207,9 @@ LEARNED_NOTE = (
     "adaptive hiding from a camera's own. On photos like those it catches about 60% of hidden "
     "data and reacts to about 1 clean photo in 100. On other kinds of image it can be badly "
     "wrong: it reacts to every scanned-film photo we tried, because film grain looks like "
-    "hidden noise to it. It is not run on JPEG files. Treat a reaction as a reason to look "
-    "closer, not as a finding."
+    "hidden noise to it, and to this app's own sample photos, which are drawn by the app, "
+    "not taken with a camera. It is not run on JPEG files. Treat a reaction as a reason to "
+    "look closer, not as a finding."
 )
 
 

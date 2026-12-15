@@ -248,7 +248,7 @@ class TestAdaptiveJpegInApp:
     def test_round_trip_through_the_page(self, tmp_path):
         shown, plate, info, download = app.hide_for_page(
             'Adaptive JPEG', self._photo(), 'meet at the north gate', 'pw', 1, False, None)
-        assert 'Hidden with adaptive JPEG' in info and 'Download the .jpg' in info
+        assert "Hidden with adaptive JPEG" in info and "Download the .jpg" in info
         assert download['visible'] and download['value'].endswith('.jpg')
         # The preview must not offer a download: it is a re-encoded copy.
         assert 'download' not in shown['buttons']
