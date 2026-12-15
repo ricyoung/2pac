@@ -1,0 +1,276 @@
+{
+ "photos": 1000,
+ "seconds": 4774.888190507889,
+ "summary": [
+  {
+   "kind": "clean",
+   "method": "JPEG, quality 75",
+   "bpp": 0,
+   "files": 1000,
+   "classic": 0.001,
+   "learned": 0.0,
+   "verdict": 0.001,
+   "learned_pe": null
+  },
+  {
+   "kind": "clean",
+   "method": "photo as it is",
+   "bpp": 0,
+   "files": 1000,
+   "classic": 0.01,
+   "learned": 0.03,
+   "verdict": 0.01,
+   "learned_pe": null
+  },
+  {
+   "kind": "clean",
+   "method": "photo that was a JPEG",
+   "bpp": 0,
+   "files": 1000,
+   "classic": 0.003,
+   "learned": 0.0,
+   "verdict": 0.003,
+   "learned_pe": null
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.01,
+   "learned": 0.029,
+   "verdict": 0.01,
+   "learned_pe": 0.4655
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.011,
+   "learned": 0.034,
+   "verdict": 0.011,
+   "learned_pe": 0.43099999999999994
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive",
+   "bpp": 0.2,
+   "files": 1000,
+   "classic": 0.011,
+   "learned": 0.08,
+   "verdict": 0.011,
+   "learned_pe": 0.361
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive",
+   "bpp": 0.4,
+   "files": 1000,
+   "classic": 0.01,
+   "learned": 0.384,
+   "verdict": 0.01,
+   "learned_pe": 0.2105
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive in JPEG",
+   "bpp": 0.02,
+   "files": 1000,
+   "classic": 0.002,
+   "learned": 0.0,
+   "verdict": 0.002,
+   "learned_pe": null
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive in JPEG",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.001,
+   "learned": 0.0,
+   "verdict": 0.001,
+   "learned_pe": null
+  },
+  {
+   "kind": "stego",
+   "method": "Adaptive in JPEG",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.001,
+   "learned": 0.0,
+   "verdict": 0.001,
+   "learned_pe": null
+  },
+  {
+   "kind": "stego",
+   "method": "DCT",
+   "bpp": 0.02,
+   "files": 1000,
+   "classic": 0.985,
+   "learned": 0.069,
+   "verdict": 0.985,
+   "learned_pe": 0.42800000000000005
+  },
+  {
+   "kind": "stego",
+   "method": "LSB",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.647,
+   "learned": 0.059,
+   "verdict": 0.647,
+   "learned_pe": 0.33999999999999997
+  },
+  {
+   "kind": "stego",
+   "method": "LSB",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.946,
+   "learned": 0.185,
+   "verdict": 0.946,
+   "learned_pe": 0.251
+  },
+  {
+   "kind": "stego",
+   "method": "LSB",
+   "bpp": 0.2,
+   "files": 1000,
+   "classic": 0.991,
+   "learned": 0.561,
+   "verdict": 0.991,
+   "learned_pe": 0.157
+  },
+  {
+   "kind": "stego",
+   "method": "LSB",
+   "bpp": 0.4,
+   "files": 1000,
+   "classic": 1.0,
+   "learned": 0.826,
+   "verdict": 1.0,
+   "learned_pe": 0.0875
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.03,
+   "learned": 0.066,
+   "verdict": 0.03,
+   "learned_pe": 0.3355
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.051,
+   "learned": 0.173,
+   "verdict": 0.051,
+   "learned_pe": 0.2505
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching",
+   "bpp": 0.2,
+   "files": 1000,
+   "classic": 0.058,
+   "learned": 0.541,
+   "verdict": 0.058,
+   "learned_pe": 0.146
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching",
+   "bpp": 0.4,
+   "files": 1000,
+   "classic": 0.065,
+   "learned": 0.85,
+   "verdict": 0.065,
+   "learned_pe": 0.0765
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching, scattered",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.02,
+   "learned": 0.09,
+   "verdict": 0.02,
+   "learned_pe": 0.2995
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching, scattered",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.031,
+   "learned": 0.301,
+   "verdict": 0.031,
+   "learned_pe": 0.2005
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching, scattered",
+   "bpp": 0.2,
+   "files": 1000,
+   "classic": 0.05,
+   "learned": 0.63,
+   "verdict": 0.05,
+   "learned_pe": 0.11599999999999999
+  },
+  {
+   "kind": "stego",
+   "method": "LSB matching, scattered",
+   "bpp": 0.4,
+   "files": 1000,
+   "classic": 0.059,
+   "learned": 0.892,
+   "verdict": 0.059,
+   "learned_pe": 0.058499999999999996
+  },
+  {
+   "kind": "stego",
+   "method": "LSB, scattered",
+   "bpp": 0.05,
+   "files": 1000,
+   "classic": 0.631,
+   "learned": 0.092,
+   "verdict": 0.631,
+   "learned_pe": 0.2975
+  },
+  {
+   "kind": "stego",
+   "method": "LSB, scattered",
+   "bpp": 0.1,
+   "files": 1000,
+   "classic": 0.987,
+   "learned": 0.295,
+   "verdict": 0.987,
+   "learned_pe": 0.198
+  },
+  {
+   "kind": "stego",
+   "method": "LSB, scattered",
+   "bpp": 0.2,
+   "files": 1000,
+   "classic": 0.998,
+   "learned": 0.651,
+   "verdict": 0.998,
+   "learned_pe": 0.11199999999999999
+  },
+  {
+   "kind": "stego",
+   "method": "LSB, scattered",
+   "bpp": 0.4,
+   "files": 1000,
+   "classic": 1.0,
+   "learned": 0.88,
+   "verdict": 1.0,
+   "learned_pe": 0.063
+  }
+ ]
+}
