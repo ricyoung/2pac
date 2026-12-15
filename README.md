@@ -17,7 +17,7 @@ license: openrail
 
 You want to put data in - use **2PAC**. You want to catch a RAT - use **RAT Finder**.
 
-**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - a live demo that hides your message in a photo and shows every pixel that changed, plus every tool below in the browser and a builder for copy-paste commands.
+**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - a live demo that hides your message in a photo and shows every pixel that changed, a side-by-side comparison of every hiding method (what it changes, whether RAT Finder catches it, whether it survives a JPEG save), plus every tool below in the browser and a builder for copy-paste commands.
 
 ```
 pip install -r requirements.txt

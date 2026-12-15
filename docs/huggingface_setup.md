@@ -35,6 +35,9 @@ Optional Space variables (Settings → Variables and secrets):
 25,000,000) set the upload limits. `TWOPAC_MAX_ADAPTIVE_PIXELS` (default
 6,000,000) is the separate, lower limit for adaptive hiding, which does more
 work per pixel.
+`TWOPAC_COMPARE_PIXELS` (default 1,000,000) is the size the Compare tab
+scales larger photos down to: it runs every method, every detector and a JPEG
+round trip, about 10 seconds per megapixel on a laptop.
 
 ## How the page is styled
 

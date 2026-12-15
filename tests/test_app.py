@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 
 import numpy as np
 import pytest
@@ -410,3 +411,61 @@ class TestCommandBuilder:
 
 def test_sample_dir_is_private():
     assert os.stat(app.SAMPLE_DIR).st_mode & 0o077 == 0
+
+
+class TestCompare:
+    """The Compare tab: one payload, every method, measured."""
+
+    def test_large_payload_separates_the_methods(self):
+        gallery, md = app.compare_methods(None, '', app.COMPARE_AMOUNTS[2])
+        rows = {line.split('|')[1].strip(): line for line in md.splitlines()
+                if line.startswith('| ') and not line.startswith('| Method')}
+        assert set(rows) == set(app.HIDE_METHODS)
+        # Plain LSB at this size is caught; the +-1 methods are not.
+        assert 'Found' in rows['LSB'] and 'Not found' not in rows['LSB']
+        assert 'Not found' in rows['LSB matching']
+        assert 'Not found' in rows['Adaptive']
+        # DCT holds far less: it says so instead of failing.
+        assert 'does not fit' in rows['DCT']
+        assert len(gallery) == 3
+        changed = {name: int(rows[name].split('|')[2].split('(')[0].replace(',', ''))
+                   for name in ('LSB', 'LSB matching', 'Adaptive')}
+        assert changed['Adaptive'] < 0.6 * changed['LSB matching']
+
+    def test_small_message_and_jpeg_survival_are_measured(self):
+        gallery, md = app.compare_methods(None, 'a short note', app.COMPARE_AMOUNTS[0])
+        rows = {line.split('|')[1].strip(): line.split('|') for line in md.splitlines()
+                if line.startswith('| ') and not line.startswith('| Method')}
+        assert len(gallery) == 4
+        # Only DCT survives the quality-95 JPEG round trip, and the test reads it back to know.
+        assert rows['DCT'][5].strip() == 'yes'
+        for name in ('LSB', 'LSB matching', 'Adaptive'):
+            assert rows[name][5].strip() == 'no'
+        assert '12 bytes' in md
+
+    def test_adaptive_keeps_out_of_smooth_areas(self):
+        cover = app.sample_clean_image()
+        payload, _ = app._compare_payload(cover, '', app.COMPARE_AMOUNTS[1])
+        with tempfile.TemporaryDirectory() as d:
+            cover_path = os.path.join(d, 'c.png')
+            Image.fromarray(cover).save(cover_path)
+            shares = {}
+            for method in ('LSB matching', 'Adaptive'):
+                out = os.path.join(d, method + '.png')
+                assert app._embed_for_compare(method, cover_path, payload, out)[0]
+                with Image.open(out) as img:
+                    shares[method] = app._smooth_share(cover, np.asarray(img.convert('RGB')))
+        assert shares['Adaptive'] < 0.4 < shares['LSB matching']
+
+    def test_page_shows_one_frame_per_method(self):
+        out = app.compare_for_page(None, '', app.COMPARE_AMOUNTS[2])
+        assert len(out) == len(app.HIDE_METHODS) + 1
+        labels = [frame['label'] for frame in out[:-1]]
+        assert labels[0].startswith('LSB: ') and labels[3] == 'DCT: did not fit'
+        assert out[3]['value'] is None and out[2]['value'] is not None
+
+    def test_large_photos_are_scaled_down(self, monkeypatch):
+        monkeypatch.setattr(app, 'COMPARE_PIXELS', 40_000)
+        gallery, md = app.compare_methods(app.sample_clean_image(), 'hi', app.COMPARE_AMOUNTS[0])
+        assert 'scaled down to' in md
+        assert gallery and gallery[0][0].shape[0] * gallery[0][0].shape[1] <= 40_000

@@ -746,6 +746,173 @@ def hide_router(method_name, image, text, password, bits, scatter, file_obj):
     return result_img, plate, info
 
 
+# ---- Compare: one payload, every method ------------------------------------
+
+COMPARE_AMOUNTS = ('The message above',
+                   'Random data filling 5% of the photo',
+                   'Random data filling 30% of the photo')
+# Larger photos are scaled down first: the comparison runs every method, every
+# detector and a JPEG round trip, about 10 seconds per megapixel.
+COMPARE_PIXELS = int(os.environ.get('TWOPAC_COMPARE_PIXELS', 1_000_000))
+_COMPARE_FILL = {COMPARE_AMOUNTS[1]: 0.05, COMPARE_AMOUNTS[2]: 0.30}
+
+
+def _compare_payload(image, secret_text, amount):
+    """What every method is asked to hide. Random bytes do not compress, so the
+    size is the size: a share of the photo's room at one bit per colour value."""
+    fill = _COMPARE_FILL.get(amount)
+    if fill is None:
+        text = secret_text if secret_text and secret_text.strip() else DEMO_SECRET
+        return text, f"the message ({len(text.encode('utf-8')):,} bytes)"
+    values = int(image.shape[0]) * int(image.shape[1]) * 3
+    size = max(1, int(values / 8 * fill) - stego_payload.KEYED_OVERHEAD - 64)
+    data = np.random.default_rng(2026).integers(0, 256, size, dtype=np.uint8).tobytes()
+    return (stego_payload.Payload(stego_payload.KIND_FILE, data, 'random.bin'),
+            f"{_size(size)} of random data")
+
+
+def _smooth_share(before, after):
+    """Share of the changed pixels that sit in the smoother half of the picture,
+    the half where a change is easiest to detect."""
+    gray = before.astype(np.float32).mean(axis=2)
+    texture = gaussian_filter(np.abs(gray - gaussian_filter(gray, 1.0)), 2.0)
+    smooth = texture <= np.median(texture)
+    changed = np.any(before != after, axis=2)
+    count = int(changed.sum())
+    return (float((changed & smooth).sum()) / count) if count else 0.0
+
+
+def _embed_for_compare(method, cover_path, payload, out_path):
+    if method == 'Adaptive':
+        return adaptive.embed_data(cover_path, payload, out_path, password=DEMO_PASSWORD)
+    if method == 'DCT':
+        return dct.embed_data(cover_path, payload, out_path, password=DEMO_PASSWORD)
+    return lsb.embed_data(cover_path, payload, out_path, password=DEMO_PASSWORD,
+                          bits_per_channel=1, matching=method == 'LSB matching')
+
+
+def _read_back(method, path):
+    if method == 'Adaptive':
+        ok, _, payload = adaptive.extract_payload(path, password=DEMO_PASSWORD)
+    elif method == 'DCT':
+        ok, _, payload = dct.extract_payload(path, password=DEMO_PASSWORD)
+    else:
+        ok, _, payload = lsb.extract_payload(path, password=DEMO_PASSWORD, bits_per_channel=1)
+    return payload if ok else None
+
+
+def _survives_jpeg(method, stego_path, payload):
+    """Save as a JPEG at quality 95, decode it again, and try to read the data."""
+    jpeg_path = back_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
+            jpeg_path = tmp.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+            back_path = tmp.name
+        with Image.open(stego_path) as img:
+            img.convert('RGB').save(jpeg_path, 'JPEG', quality=95)
+        with Image.open(jpeg_path) as img:
+            img.convert('RGB').save(back_path, 'PNG')
+        found = _read_back(method, back_path)
+        return found is not None and found.data == stego_payload.as_payload(payload).data
+    except Exception:
+        return False
+    finally:
+        _cleanup(jpeg_path, back_path)
+
+
+def compare_methods(image, secret_text, amount=COMPARE_AMOUNTS[0]):
+    """Hide the same thing with every method and measure each result.
+
+    Returns ``(gallery items, markdown)``. Each gallery item is a change
+    plate with its caption.
+    """
+    if image is None:
+        image = sample_clean_image()
+    problem = _array_problem(np.asarray(image))
+    if problem:
+        return [], problem
+    image = _rgb(image)
+    scaled = ''
+    pixels = int(image.shape[0]) * int(image.shape[1])
+    if pixels > COMPARE_PIXELS:
+        factor = (COMPARE_PIXELS / pixels) ** 0.5
+        size = (max(8, int(image.shape[1] * factor)), max(8, int(image.shape[0] * factor)))
+        image = np.asarray(Image.fromarray(image).resize(size, Image.Resampling.LANCZOS))
+        scaled = (f" The photo was scaled down to {size[0]:,} × {size[1]:,} pixels first, to "
+                  "keep the comparison quick.")
+
+    payload, described = _compare_payload(image, secret_text, amount)
+    cover_path = None
+    try:
+        cover_path = _save_numpy_image(image)
+        gallery, rows, found_by = [], [], []
+        for method in HIDE_METHODS:
+            out_path = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+                    out_path = tmp.name
+                ok, msg, _ = _embed_for_compare(method, cover_path, payload, out_path)
+                if not ok:
+                    reason = 'does not fit' if 'too large' in msg.lower() or 'capacity' in msg.lower() else 'failed'
+                    rows.append(f"| {method} | {reason} | | | |")
+                    continue
+                with Image.open(out_path) as img:
+                    stego = np.array(img.convert('RGB'))
+                plate, changed, total = change_plate(image, stego)
+                smooth = _smooth_share(image, stego)
+                flagged, score, details = rat_finder.analyze_image(out_path, sensitivity='medium')
+                deciders = [SIGNAL_LABELS.get(k, k) for k in rat_finder.STRONG_SIGNALS
+                            if isinstance(details.get(k), dict) and details[k].get('suspicious')]
+                if flagged:
+                    found_by.append(f"**{method}** (by {', '.join(deciders)})")
+                verdict = _badge('Found', 'red') if flagged else _badge('Not found', 'green')
+                survives = 'yes' if _survives_jpeg(method, out_path, payload) else 'no'
+                rows.append(f"| {method} | {changed:,} ({_share(changed, total)}) | "
+                            f"{smooth * 100:.0f}% | {verdict} {score:.0f} | {survives} |")
+                gallery.append((plate, f"{method}: {changed:,} values changed"))
+            finally:
+                _cleanup(out_path)
+
+        summary = (f"Every method hid **{described}** in the same photo, encrypted with the same "
+                   "password, so no marker gives any of them away. ")
+        if found_by:
+            summary += f"RAT Finder found the data hidden with {'; '.join(found_by)}."
+        else:
+            summary += "RAT Finder found none of them at this size."
+        summary += scaled
+        table = "\n".join([
+            "| Method | Changed | In smooth areas | RAT Finder | Survives JPEG |",
+            "|---|---|---|---|---|",
+            *rows])
+        notes = ("*In smooth areas* is the share of changed pixels in the smoother half of the "
+                 "photo, where a change is easiest to spot. LSB and LSB matching fill the photo "
+                 "from the top, so their share depends on what is at the top: here, often sky. "
+                 "*Survives JPEG* is measured: the result is saved as a JPEG at "
+                 "quality 95, decoded and read again. RAT Finder runs at medium sensitivity. Its "
+                 "statistical tests are built for LSB replacement, so *Not found* for the other "
+                 "methods is a limit of the detector, not proof the data is safe.")
+        return gallery, f"{summary}\n\n{table}\n\n{notes}"
+    except Exception as e:
+        return [], f"{_badge('Error', 'red')} {str(e)}"
+    finally:
+        _cleanup(cover_path)
+
+
+def compare_for_page(image, secret_text, amount):
+    """``compare_methods`` laid out as one frame per method."""
+    gallery, md = compare_methods(image, secret_text, amount)
+    plates = {caption.split(':')[0]: (plate, caption) for plate, caption in gallery}
+    frames = []
+    for method in HIDE_METHODS:
+        if method in plates:
+            plate, caption = plates[method]
+            frames.append(gr.update(value=plate, label=caption))
+        else:
+            frames.append(gr.update(value=None, label=f"{method}: did not fit" if gallery else method))
+    return (*frames, md)
+
+
 EXTRACT_METHODS = ('Auto', 'LSB', 'Adaptive', 'DCT', 'RDH')
 _METHOD_NAMES = {'LSB': 'LSB', 'Adaptive': 'adaptive embedding', 'DCT': 'DCT',
                  'RDH': 'reversible data hiding'}
@@ -1181,6 +1348,14 @@ def _frame_caption(number, text):
     return f"<p class='frame-cap'><span class='frame-no'>{number}</span>{text}</p>"
 
 
+COMPARE_INTRO = """
+## Same message, every method
+
+Hide one payload with each method, then see what each one changed, how much of it landed in
+smooth areas, whether RAT Finder catches it, and whether it survives a JPEG save. Larger
+payloads show the differences best.
+"""
+
 HOW_HIDING_WORKS = """
 ## How a photo carries a message
 
@@ -1609,6 +1784,29 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                            inputs=[hide_method, hide_in, hide_text, hide_pass, hide_bits,
                                    hide_scatter, hide_file],
                            outputs=[hide_out_img, hide_plate, hide_out_text], api_name="hide")
+
+        with gr.Tab("Compare", id="compare"):
+            gr.Markdown(COMPARE_INTRO)
+            with gr.Row(equal_height=True):
+                cmp_in = gr.Image(label="Photo (leave empty for the sample)", type="numpy",
+                                  height=220, format="png", sources=["upload", "clipboard"],
+                                  scale=3, min_width=260)
+                with gr.Column(scale=4, min_width=280):
+                    cmp_text = gr.Textbox(label="Message", lines=3, max_lines=6,
+                                          max_length=2000, value=DEMO_SECRET)
+                    cmp_amount = gr.Radio(list(COMPARE_AMOUNTS), value=COMPARE_AMOUNTS[2],
+                                          label="What to hide")
+                    cmp_btn = gr.Button("Compare the methods", variant="primary")
+            cmp_plates = []
+            with gr.Row():
+                for method in HIDE_METHODS:
+                    with gr.Column(min_width=160, elem_classes="frame-col"):
+                        cmp_plates.append(gr.Image(label=method, format="png", interactive=False,
+                                                   buttons=["fullscreen"], elem_classes="frame"))
+            cmp_out = gr.Markdown("Press **Compare the methods** to run every method on the "
+                                  "same photo.")
+            cmp_btn.click(fn=compare_for_page, inputs=[cmp_in, cmp_text, cmp_amount],
+                          outputs=[*cmp_plates, cmp_out], api_name="compare")
 
         with gr.Tab("Extract", id="extract"):
             with gr.Row():
