@@ -45,6 +45,7 @@ python ratfinder.py check broken.jpg --check-visual
 | **LSB** | Overwrites the least significant bit(s) of pixel values; invisible to the eye | ~375 KB per megapixel | PNG only |
 | **LSB matching** (`--matching`) | Nudges a pixel ±1 instead of overwriting its bit. Same extraction, but the statistical fingerprint RAT Finder looks for is gone | ~375 KB per megapixel | PNG only |
 | **Adaptive** (`--adaptive`) | Scores every pixel (HILL cost map), then uses syndrome-trellis codes to make the fewest ±1 changes it can, in texture and noise rather than smooth areas. Needs a password | ~187 KB per megapixel | PNG only |
+| **Adaptive JPEG** (`--jpeg-adaptive`) | The same cost-plus-code idea inside a JPEG file: J-UNIWARD costs on the stored luminance DCT coefficients, then syndrome-trellis codes. Input JPEGs keep their quantisation tables; other images are saved as a quality-90 JPEG first. Needs a password | ~60 KB per megapixel | It *is* a JPEG; a re-save or resize erases it |
 | **LSB + Scatter** (`--scatter`) | Spreads the bits over the whole image. With a password the order comes from the password and a random per-image salt | Same as LSB | PNG only |
 | **RDH** (`--rdh`) | Reversible data hiding via histogram shifting; original image perfectly restored. Not covert: the PNG carries the values needed to undo it | Low (depends on histogram peak) | PNG only |
 | **DCT** (`--dct`) | Quantization index modulation of mid-frequency luminance DCT coefficients on JPEG's 8×8 grid | ~1.5 KB per megapixel | PNG, and JPEG re-save at quality ~95 |
@@ -69,6 +70,10 @@ python 2pac.py hide --image photo.png --data "secret" --matching --output out.pn
 # Adaptive: fewest changes, placed where they hide best (password required)
 python 2pac.py hide --image photo.png --data "secret" --password --adaptive --output out.png
 python 2pac.py extract --image out.png --password --adaptive
+
+# Adaptive inside a JPEG: the output is a .jpg (password required)
+python 2pac.py hide --image photo.jpg --data "secret" --password --jpeg-adaptive --output out.jpg
+python 2pac.py extract --image out.jpg --password --jpeg-adaptive
 
 # Scattered over the whole image
 python 2pac.py hide --image photo.png --data "secret" --password --scatter --output out.png
@@ -200,6 +205,8 @@ A 1000×1000 image can hide ~375 KB of text this way.
 
 **Adaptive mode** is the approach research steganography has used since HUGO (2010), in two parts. A *cost map* says how risky it is to change each value: 2PAC uses HILL (Li, Wang, Huang and Li, 2014), which is cheap in texture and noise and expensive in smooth areas such as sky. *Syndrome-trellis codes* (Filler, Judas and Fridrich, 2011) then choose a set of ±1 changes that carries the message at close to the lowest total cost. The message is read back as parity checks over the pixels, in an order that comes from the password, so the receiver does not need to know which pixels were changed or what the costs were. Measured on three test photographs against LSB matching with the same message: about half as many changed values, and at low and medium payloads 1–6% of them in the smoother half of the image instead of 50%. The code is implemented in numpy in `adaptive_steg.py` (constraint height 7; a batched Viterbi search over independent 256-bit chunks, about a million cover values per second), and a unit test checks it against brute force on small inputs.
 
+**Adaptive JPEG mode** (`jpeg_adaptive_steg.py`) applies the same idea to the numbers a JPEG file stores: the quantised DCT coefficients of each 8×8 luminance block, read and written with [jpeglib](https://github.com/martinbenes1996/jpeglib) so nothing is decoded and re-encoded. The cost of a ±1 change to a coefficient comes from J-UNIWARD (Holub, Fridrich and Denemark, 2014): the change is turned back into pixels, run through three Daubechies-8 wavelet filters, and weighed against the photo's own wavelet response in the 23×23 pixels it touches. Changes in busy blocks cost little, changes in flat blocks a lot. The colour channels and quantisation tables are left exactly as they were. The payload format (salt, encrypted header, STC-coded body) is the adaptive PNG one. On the test suite's photo, smooth on top and textured below, 1,543 bytes took 4,403 coefficient changes (2.8 hidden bits per change), and 31 of them (0.7%) landed in the smooth half.
+
 **LSB matching** writes the same bits as LSB, but when a pixel's last bit is wrong it adds or subtracts 1 at random instead of flipping the bit. Flipping always swaps 2k↔2k+1, which is exactly the fingerprint the chi-square, RS, SPA and WS detectors measure; ±1 changes don't leave it.
 
 ---
@@ -243,6 +250,7 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── stego_payload.py        # Payload format: AES-256-GCM/Argon2id, files, compression
 ├── steg_embedder.py        # LSB engine (replacement or matching, optional scattering)
 ├── adaptive_steg.py        # Content-adaptive engine (HILL costs + syndrome-trellis codes)
+├── jpeg_adaptive_steg.py   # Adaptive hiding inside JPEG files (J-UNIWARD costs + STCs)
 ├── rdh_embedder.py         # Reversible data hiding engine (histogram shifting)
 ├── dct_steg.py             # DCT/QIM engine (JPEG-robust)
 ├── rat_finder.py           # Detection: WS, chi-square, RS, SPA, tool signatures, DCT lattice
@@ -265,12 +273,12 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ### Advanced Steganography Methods
 
-2PAC implements LSB replacement, LSB matching, content-adaptive embedding (HILL costs with syndrome-trellis codes), RDH and DCT/QIM embedding. What the current research literature offers beyond that, and what stands in the way of adding it:
+2PAC implements LSB replacement, LSB matching, content-adaptive embedding (HILL costs with syndrome-trellis codes) in PNGs and inside JPEG files (J-UNIWARD costs), RDH and DCT/QIM embedding. What the current research literature offers beyond that, and what stands in the way of adding it:
 
 | Method | How it works | Advantage |
 |---|---|---|
 | **Better cost maps** | Adaptive mode uses HILL. MiPOD (2016) derives costs from a statistical model of the image noise instead of a filter, and S-UNIWARD (2014) uses wavelet residuals. Either would slot into `hill_costs()` without changing the format. | Somewhat harder to detect at the same payload. The gain over HILL is modest, and measuring it needs a steganalysis benchmark this project does not have. |
-| **Adaptive embedding inside JPEG files** | J-UNIWARD and UERD apply the same cost-plus-code idea to the quantised DCT coefficients stored in a JPEG, and newer work makes the result survive recompression (errorless and lattice-based robust schemes, 2023 to 2025). | Works on the format most photos are actually shared in. It needs read/write access to JPEG coefficients, which Pillow does not expose; it would take a dependency such as `jpeglib`. |
+| **JPEG hiding that survives recompression** | `--jpeg-adaptive` is destroyed by a re-save. Errorless and lattice-based robust schemes (2023 to 2025) choose changes that come through a known recompression intact. | Would survive the recompression social networks apply. Each scheme is tied to one quality setting and costs capacity. |
 | **Spread spectrum** | Spreads the hidden signal across the entire image using a pseudo-random noise sequence keyed to a password. The signal is below the noise floor of the image. | Extremely resistant to detection and partially survives lossy compression, cropping, and resizing. Used in digital watermarking. |
 | **Palette-based (GIF/PNG-8)** | For indexed-color images, reorders the color palette or modifies palette entries. The pixel indices don't change - only the color table does. | Works on formats that LSB can't touch. Invisible because the displayed image is identical. |
 | **Wavelet-domain embedding** | Operates on wavelet coefficients instead of DCT blocks. Wavelet transforms capture both frequency and spatial information simultaneously. | Better capacity than DCT with similar detectability. Used in JPEG 2000 and some watermarking standards. |

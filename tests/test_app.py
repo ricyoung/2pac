@@ -227,6 +227,58 @@ class TestAdaptiveInApp:
         assert app.capacity_note(None, 'LSB', 1) == ''
 
 
+class TestAdaptiveJpegInApp:
+    def _photo(self, size=(256, 256)):
+        """Smooth on the left, busy on the right, like the JPEG module's tests."""
+        rng = np.random.default_rng(5)
+        h, w = size
+        left = np.tile(np.linspace(60, 120, w // 2), (h, 1))
+        right = rng.normal(128, 40, (h, w - w // 2))
+        grey = np.clip(np.hstack([left, right]), 0, 255)
+        return np.repeat(grey[..., None], 3, axis=2).astype(np.uint8)
+
+    def test_round_trip_through_the_page(self, tmp_path):
+        shown, plate, info, download = app.hide_for_page(
+            'Adaptive JPEG', self._photo(), 'meet at the north gate', 'pw', 1, False, None)
+        assert 'Hidden with adaptive JPEG' in info and 'Download the .jpg' in info
+        assert download['visible'] and download['value'].endswith('.jpg')
+        # The preview must not offer a download: it is a re-encoded copy.
+        assert 'download' not in shown['buttons']
+        assert plate.shape == (256, 256, 3)
+        result, _ = app.extract_data(download['value'], 'pw', 1, 'Adaptive JPEG')
+        assert '>Extracted<' in result and 'meet at the north gate' in result
+        found, _ = app.extract_data(download['value'], 'pw', 1, 'Auto')
+        assert 'meet at the north gate' in found and 'adaptive JPEG' in found
+
+    def test_the_router_keeps_three_outputs(self):
+        out = app.hide_router('Adaptive JPEG', self._photo(), 'x', 'pw', 1, False, None)
+        assert len(out) == 3 and out[0] is not None
+
+    def test_png_methods_hide_the_download(self):
+        shown, _, _, download = app.hide_for_page('LSB', self._photo(), 'x', '', 1, False, None)
+        assert download['visible'] is False and 'download' in shown['buttons']
+
+    def test_password_is_required(self):
+        _, _, info, path = app.hide_jpeg_adaptive(self._photo(), 'x', '')
+        assert path is None and 'Password needed' in info
+
+    def test_large_images_are_refused(self, monkeypatch):
+        monkeypatch.setattr(app, 'MAX_ADAPTIVE_PIXELS', 10_000)
+        _, _, info, path = app.hide_jpeg_adaptive(self._photo(), 'x', 'pw')
+        assert path is None and 'Too large' in info
+
+    def test_a_png_is_not_mistaken_for_jpeg_data(self, tmp_path):
+        path = str(tmp_path / 'plain.png')
+        Image.fromarray(self._photo()).save(path)
+        result, _ = app.extract_data(path, 'pw', 1, 'Adaptive JPEG')
+        assert 'Nothing extracted' in result
+
+    def test_capacity_note_and_command(self):
+        assert 'room for about' in app.capacity_note(self._photo(), 'Adaptive JPEG', 1)
+        command = app._build_stego_cmd('hide', 'a.png', 'x', 'b.jpg', False, 'Adaptive JPEG')
+        assert '--jpeg-adaptive' in command and '--password' in command
+
+
 class TestFindItForMe:
     """Extract with method 'Auto' tries every method and setting."""
 

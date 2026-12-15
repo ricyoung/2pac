@@ -27,6 +27,7 @@ from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter
 from adaptive_steg import AdaptiveStegEmbedder
 from dct_steg import DctStegEmbedder
 import find_bad_images
+from jpeg_adaptive_steg import JpegAdaptiveStegEmbedder
 import rat_finder
 from rdh_embedder import RdhEmbedder
 from steg_embedder import StegEmbedder
@@ -38,6 +39,7 @@ lsb = StegEmbedder()
 dct = DctStegEmbedder()
 rdh = RdhEmbedder()
 adaptive = AdaptiveStegEmbedder()
+jpeg_adaptive = JpegAdaptiveStegEmbedder()
 
 # --- Limits for the public app -------------------------------------------
 # Image work costs memory in proportion to the decoded pixel count, not the
@@ -102,15 +104,25 @@ EXTRACT_DIR = tempfile.mkdtemp(prefix='2pac_extract_')
 atexit.register(shutil.rmtree, EXTRACT_DIR, ignore_errors=True)
 MAX_TEXT_SHOWN = 100_000
 
+# Hidden JPEGs are written here for download: a JPEG cannot go through
+# gr.Image, which would hand the visitor a re-encoded copy without the data.
+HIDDEN_DIR = tempfile.mkdtemp(prefix='2pac_hidden_')
+atexit.register(shutil.rmtree, HIDDEN_DIR, ignore_errors=True)
+
+
+def _fresh_folder(parent):
+    """A new private folder under ``parent``, pruning ones over ten minutes old."""
+    now = time.time()
+    for name in os.listdir(parent):
+        old = os.path.join(parent, name)
+        if now - os.path.getmtime(old) > 600:
+            shutil.rmtree(old, ignore_errors=True)
+    return tempfile.mkdtemp(dir=parent)
+
 
 def _offer_download(payload):
     """Write an extracted payload to a private path Gradio can serve."""
-    now = time.time()
-    for name in os.listdir(EXTRACT_DIR):
-        old = os.path.join(EXTRACT_DIR, name)
-        if now - os.path.getmtime(old) > 600:
-            shutil.rmtree(old, ignore_errors=True)
-    folder = tempfile.mkdtemp(dir=EXTRACT_DIR)
+    folder = _fresh_folder(EXTRACT_DIR)
     # The embedded name is untrusted: safe_filename strips any directories.
     name = stego_payload.safe_filename(payload.filename) if payload.is_file else 'extracted.txt'
     path = os.path.join(folder, name)
@@ -680,7 +692,75 @@ def hide_dct(image, secret_text, password, file_obj=None):
         _cleanup(input_path, output_path)
 
 
+def hide_jpeg_adaptive(image, secret_text, password, file_obj=None):
+    """Adaptive hiding inside a JPEG's coefficients.
+
+    Returns ``(cover, result, markdown, jpeg path)``: the photo as a plain
+    quality-90 JPEG and as the JPEG that carries the data, both decoded for
+    display, and the file to download.
+    """
+    if image is None:
+        return None, None, "Choose a photo first.", None
+    problem = _array_problem(image)
+    if problem:
+        return None, None, problem, None
+    pixels = int(image.shape[0]) * int(image.shape[1])
+    if pixels > MAX_ADAPTIVE_PIXELS:
+        return None, None, (
+            f"{_badge('Too large', 'red')}\n\n"
+            f"Adaptive JPEG works on photos up to **{MAX_ADAPTIVE_PIXELS / 1e6:.0f} MP** in the "
+            f"web app; this one has {pixels / 1e6:.1f} MP. Use a smaller photo or the "
+            "command-line tool."
+        ), None
+    if not password:
+        return None, None, (
+            f"{_badge('Password needed', 'yellow')}\n\n"
+            "Adaptive JPEG places the data in an order that comes from the password, so it "
+            "cannot work without one. Add a password and try again."
+        ), None
+    secret_text, problem = _secret_from(secret_text, file_obj)
+    if problem:
+        return None, None, problem, None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix='2pac_jpeg_') as work:
+            cover_path = os.path.join(work, 'cover.jpg')
+            Image.fromarray(image).convert('RGB').save(cover_path, 'JPEG',
+                                                       quality=JPEG_QUALITY)
+            output_path = os.path.join(_fresh_folder(HIDDEN_DIR), 'hidden.jpg')
+            ok, msg, stats = jpeg_adaptive.embed_data(cover_path, secret_text, output_path,
+                                                      password=password)
+            if not ok:
+                tone = 'Too large' if 'too large' in msg.lower() else 'Not hidden'
+                return None, None, f"{_badge(tone, 'red')}\n\n{msg}", None
+            with Image.open(cover_path) as img:
+                cover = np.asarray(img.convert('RGB'))
+        with Image.open(output_path) as img:
+            result = np.asarray(img.convert('RGB'))
+        info = (
+            f"{_verdict('Hidden with adaptive JPEG', 'green')}\n\n"
+            f"- **Hidden:** {stats['kind']}, {stats['data_size']:,} bytes after compression "
+            "and encryption\n"
+            f"- **Encryption:** {stats['encryption']}\n"
+            + _marker_line(True, "Changes are ±1 on JPEG coefficients in busy 8×8 blocks; "
+                                 "RAT Finder's tests cannot measure them.") +
+            f"- **Changed:** {stats['coefficients_changed']:,} JPEG coefficients, "
+            f"{stats['bits_per_change']} hidden bits for each\n"
+            f"- **Room used:** {stats['utilization']}\n\n"
+            f"Your photo was first saved as a JPEG at quality {JPEG_QUALITY}; the left "
+            "picture is that JPEG. **Download the .jpg file below.** It is the only copy "
+            "that carries the data: the preview pictures are re-encoded for display, and "
+            "re-saving or resizing the JPEG erases the message."
+        )
+        return cover, result, info, output_path
+    except Exception as e:
+        return None, None, f"{_badge('Error', 'red')}\n\n{str(e)}", None
+
+
 HIDE_METHODS = ('LSB', 'LSB matching', 'Adaptive', 'DCT')
+JPEG_QUALITY = 90
+# The Hide tab also offers hiding inside a JPEG; the comparison does not.
+HIDE_TAB_METHODS = HIDE_METHODS + ('Adaptive JPEG',)
 METHOD_HELP = {
     'LSB': "**LSB** overwrites the lowest bit of each colour value, in order. It holds the "
            "most. RAT Finder's statistical tests can measure it.",
@@ -692,7 +772,11 @@ METHOD_HELP = {
                 "room of LSB and half the changes of LSB matching. Needs a password.",
     'DCT': "**DCT** stores the data in the frequencies JPEG keeps, so it survives being saved "
            "as a JPEG at quality 95 or so. It holds far less, and RAT Finder can identify it.",
+    'Adaptive JPEG': "**Adaptive JPEG** saves the photo as a JPEG, then hides the data in the "
+                     "JPEG itself: the fewest changes it can make, in the busiest 8×8 blocks. "
+                     "The result is a .jpg to download. Needs a password.",
 }
+HIDE_RESULT_LABEL = "Result: download this PNG"
 HIDE_EMPTY = ("The finished image appears here, next to a map of every pixel that changed.")
 
 
@@ -703,10 +787,13 @@ def capacity_note(image, method_name, bits):
     try:
         arr = np.asarray(image)
         pixels = int(arr.shape[0]) * int(arr.shape[1])
-        if pixels > MAX_PIXELS or (method_name == 'Adaptive' and pixels > MAX_ADAPTIVE_PIXELS):
+        if pixels > MAX_PIXELS or (method_name in ('Adaptive', 'Adaptive JPEG')
+                                   and pixels > MAX_ADAPTIVE_PIXELS):
             return ""       # the handler explains the limit when asked to hide
         pil = Image.fromarray(arr)
-        if method_name == 'DCT':
+        if method_name == 'Adaptive JPEG':
+            room = jpeg_adaptive.calculate_capacity(pil)
+        elif method_name == 'DCT':
             room = dct.calculate_capacity(pil)
         elif method_name == 'Adaptive':
             room = adaptive.calculate_capacity(pil)
@@ -728,9 +815,16 @@ def method_changed(method_name, image, bits):
             capacity_note(image, method_name, bits))
 
 
-def hide_router(method_name, image, text, password, bits, scatter, file_obj):
-    """Hide with the chosen method. Returns ``(result image, change plate, markdown)``."""
-    if method_name == 'DCT':
+def _hide(method_name, image, text, password, bits, scatter, file_obj):
+    """Hide with the chosen method.
+
+    Returns ``(result image, change plate, markdown, JPEG to download or None)``.
+    """
+    jpeg_path = None
+    if method_name == 'Adaptive JPEG':
+        original, result_img, info, jpeg_path = hide_jpeg_adaptive(image, text, password,
+                                                                   file_obj=file_obj)
+    elif method_name == 'DCT':
         original, result_img, info = hide_dct(image, text, password, file_obj=file_obj)
     elif method_name == 'Adaptive':
         original, result_img, info = hide_adaptive(image, text, password, file_obj=file_obj)
@@ -739,11 +833,33 @@ def hide_router(method_name, image, text, password, bits, scatter, file_obj):
                                               matching=method_name == 'LSB matching',
                                               file_obj=file_obj)
     if result_img is None:
-        return None, None, info
+        return None, None, info, None
     plate, changed, total = change_plate(original, result_img)
-    info += (f"\n\n**What changed:** {changed:,} of {total:,} colour values "
-             f"({_share(changed, total)}). Each white mark on the map is a changed pixel.")
-    return result_img, plate, info
+    what = ("the decoded pictures differ in" if jpeg_path else "")
+    info += (f"\n\n**What changed:** {what + ' ' if what else ''}{changed:,} of {total:,} "
+             f"colour values ({_share(changed, total)}). Each white mark on the map is a "
+             "changed pixel.")
+    return result_img, plate, info, jpeg_path
+
+
+def hide_router(method_name, image, text, password, bits, scatter, file_obj):
+    """Hide with the chosen method. Returns ``(result image, change plate, markdown)``."""
+    return _hide(method_name, image, text, password, bits, scatter, file_obj)[:3]
+
+
+def hide_for_page(method_name, image, text, password, bits, scatter, file_obj):
+    """``hide_router`` plus the download for a hidden JPEG."""
+    result_img, plate, info, jpeg_path = _hide(method_name, image, text, password, bits,
+                                               scatter, file_obj)
+    if jpeg_path:
+        # The preview is a re-encoded copy without the data: no download
+        # button on it, and the real file offered below instead.
+        shown = gr.update(value=result_img, label="Preview: download the .jpg below",
+                          buttons=["fullscreen"])
+    else:
+        shown = gr.update(value=result_img, label=HIDE_RESULT_LABEL,
+                          buttons=["download", "fullscreen"])
+    return shown, plate, info, gr.update(value=jpeg_path, visible=bool(jpeg_path))
 
 
 # ---- Compare: one payload, every method ------------------------------------
@@ -913,15 +1029,16 @@ def compare_for_page(image, secret_text, amount):
     return (*frames, md)
 
 
-EXTRACT_METHODS = ('Auto', 'LSB', 'Adaptive', 'DCT', 'RDH')
-_METHOD_NAMES = {'LSB': 'LSB', 'Adaptive': 'adaptive embedding', 'DCT': 'DCT',
+EXTRACT_METHODS = ('Auto', 'LSB', 'Adaptive', 'Adaptive JPEG', 'DCT', 'RDH')
+_METHOD_NAMES = {'LSB': 'LSB', 'Adaptive': 'adaptive embedding',
+                 'Adaptive JPEG': 'adaptive JPEG embedding', 'DCT': 'DCT',
                  'RDH': 'reversible data hiding'}
 
 
 # How a failed attempt reads when the method simply found nothing. Anything
 # else ("not encrypted but a password was given", "data is damaged") is worth
 # showing even when another method is tried afterwards.
-_NOTHING_THERE = ('No ', 'Adaptive mode needs', 'Error extracting')
+_NOTHING_THERE = ('No ', 'Adaptive mode needs', 'JPEG adaptive mode needs', 'Error extracting')
 
 
 def _extract_attempts(method, bits_per_channel, scatter, has_password):
@@ -930,7 +1047,7 @@ def _extract_attempts(method, bits_per_channel, scatter, has_password):
         return [(method, int(bits_per_channel or 1), bool(scatter))]
     tries = [('LSB', 1, False), ('LSB', 1, True)]
     if has_password:
-        tries.append(('Adaptive', 1, False))
+        tries += [('Adaptive', 1, False), ('Adaptive JPEG', 1, False)]
     tries += [('DCT', 1, False), ('RDH', 1, False)]
     tries += [('LSB', bits, spread) for bits in (2, 3, 4) for spread in (False, True)]
     return tries
@@ -943,6 +1060,8 @@ def _extract_once(path, password, method, bits, scatter):
         return rdh.extract_payload(path, password=password)
     if method == 'Adaptive':
         return adaptive.extract_payload(path, password=password)
+    if method == 'Adaptive JPEG':
+        return jpeg_adaptive.extract_payload(path, password=password)
     return lsb.extract_payload(path, password=password, bits_per_channel=bits, scatter=scatter)
 
 
@@ -985,9 +1104,9 @@ def extract_data(file_obj, password, bits_per_channel, method, scatter=False):
                 msg = specific or stego_payload.not_found_message(pwd).replace(
                     "the password or the settings (method, bits/channel, scatter) are wrong",
                     "the password is wrong")
-                hint = ("Every 2PAC method and setting was tried. If the image was saved as a "
-                        "JPEG, resized or screenshotted since the data was hidden, the data is "
-                        "gone (only DCT survives a high-quality JPEG save).")
+                hint = ("Every 2PAC method and setting was tried. If the image was re-saved "
+                        "(as a JPEG or otherwise), resized or screenshotted since the data was "
+                        "hidden, the data is gone (only DCT survives a high-quality JPEG save).")
             else:
                 hint = ("Check the password and the settings, or choose **Find it for me** to "
                         "try every method. If the image was re-saved as a JPEG since, only DCT "
@@ -1233,9 +1352,10 @@ def _build_stego_cmd(subcommand, image_path, data, output, password, method='LSB
             parts.append(f"--output {quote(output)}")
     elif save_path:
         parts.append(f"--save {quote(save_path)}")
-    if password or method == 'Adaptive':
+    if password or method in ('Adaptive', 'Adaptive JPEG'):
         parts.append("--password")
-    flag = {'Adaptive': '--adaptive', 'DCT': '--dct', 'RDH': '--rdh'}.get(method)
+    flag = {'Adaptive': '--adaptive', 'Adaptive JPEG': '--jpeg-adaptive', 'DCT': '--dct',
+            'RDH': '--rdh'}.get(method)
     if flag:
         parts.append(flag)
     else:
@@ -1380,6 +1500,7 @@ A 1000 × 1000 photo has three million of these numbers. One bit from each is ro
 | LSB | Overwrites the last bit of each value, in order. Can use up to 4 bits per value. | About 370 KB per bit | No | Measures it and estimates its size |
 | LSB matching | Adds or subtracts one instead of overwriting the bit. | About 370 KB | No | Nothing, when a password is set |
 | Adaptive | Scores every pixel, then makes the fewest changes it can in the places that hide them best. | About 185 KB | No | Nothing |
+| Adaptive JPEG | The same idea inside a JPEG file: ±1 changes to the stored coefficients of the busiest 8 × 8 blocks. The result is a .jpg. | About 60 KB | It is a JPEG; saving it again erases the data | Nothing |
 | DCT | Writes to mid-frequency coefficients on the 8 × 8 grid JPEG uses. | About 6 KB | Yes, at quality 95 or so | Identifies it |
 | Reversible (command line only) | Shifts part of the histogram; the original image can be restored exactly. | Depends on the image | No | Identifies it |
 
@@ -1388,6 +1509,13 @@ changing each pixel comes from HILL (Li, Wang, Huang and Li, 2014): low in textu
 high in smooth areas. Syndrome-trellis codes (Filler, Judas and Fridrich, 2011) then find a
 set of ±1 changes that carries the message at close to the lowest total cost. The message is
 read back as parity checks over the pixels, so the receiver needs only the password.
+
+Adaptive JPEG works on the numbers a JPEG file actually stores: the rounded frequency
+coefficients of each 8 × 8 block. Its costs come from J-UNIWARD (Holub, Fridrich and Denemark,
+2014), which asks how much a change to one coefficient disturbs the photo's fine detail as
+measured by wavelet filters; busy blocks absorb it, flat ones do not. Only brightness is
+changed, and the JPEG's quality settings are kept, so the file looks like any other JPEG from
+the same camera or app.
 
 ## What a password does
 
@@ -1753,7 +1881,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     hide_pass = gr.Textbox(
                         label="Password", type="password",
                         info="Without one, anyone who knows 2PAC can find and read what you hide.")
-                    hide_method = gr.Radio(list(HIDE_METHODS), value="LSB", label="Method")
+                    hide_method = gr.Radio(list(HIDE_TAB_METHODS), value="LSB", label="Method")
                     hide_method_help = gr.Markdown(METHOD_HELP["LSB"])
                     hide_bits = gr.Slider(1, 4, value=1, step=1, label="Bits per channel",
                                           info="More bits hold more and are easier to detect.")
@@ -1764,13 +1892,15 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     hide_btn = gr.Button("Hide it", variant="primary")
                 with gr.Column(scale=6, min_width=320):
                     with gr.Row():
-                        hide_out_img = gr.Image(label="Result: download this PNG",
+                        hide_out_img = gr.Image(label=HIDE_RESULT_LABEL,
                                                 format="png", interactive=False,
                                                 buttons=["download", "fullscreen"],
                                                 elem_classes="frame", min_width=200)
                         hide_plate = gr.Image(label="What changed", format="png",
                                               interactive=False, buttons=["fullscreen"],
                                               elem_classes="frame", min_width=200)
+                    hide_out_jpeg = gr.File(label="The JPEG that carries your data",
+                                            visible=False, interactive=False)
                     hide_out_text = gr.Markdown(HIDE_EMPTY)
 
             hide_sample.click(fn=sample_clean_image, outputs=[hide_in], api_visibility="private")
@@ -1780,10 +1910,11 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
             for trigger in (hide_in.change, hide_bits.release):
                 trigger(fn=capacity_note, inputs=[hide_in, hide_method, hide_bits],
                         outputs=[hide_room], api_visibility="private")
-            hide_btn.click(fn=hide_router,
+            hide_btn.click(fn=hide_for_page,
                            inputs=[hide_method, hide_in, hide_text, hide_pass, hide_bits,
                                    hide_scatter, hide_file],
-                           outputs=[hide_out_img, hide_plate, hide_out_text], api_name="hide")
+                           outputs=[hide_out_img, hide_plate, hide_out_text, hide_out_jpeg],
+                           api_name="hide")
 
         with gr.Tab("Compare", id="compare"):
             gr.Markdown(COMPARE_INTRO)
@@ -1819,7 +1950,8 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                           info="Leave empty if none was used.")
                     ext_method = gr.Radio(
                         [("Find it for me", "Auto"), ("LSB", "LSB"), ("Adaptive", "Adaptive"),
-                         ("DCT", "DCT"), ("Reversible", "RDH")],
+                         ("Adaptive JPEG", "Adaptive JPEG"), ("DCT", "DCT"),
+                         ("Reversible", "RDH")],
                         value="Auto", label="Method",
                         info="Find it for me tries every method and setting.")
                     ext_bits = gr.Slider(1, 4, value=1, step=1, label="Bits per channel",
@@ -1958,7 +2090,8 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     with gr.Column(min_width=280):
                         stego_method = gr.Dropdown(
                             [("LSB", "LSB"), ("LSB matching", "LSB matching"),
-                             ("Adaptive", "Adaptive"), ("DCT", "DCT"), ("Reversible", "RDH")],
+                             ("Adaptive", "Adaptive"), ("Adaptive JPEG", "Adaptive JPEG"),
+                             ("DCT", "DCT"), ("Reversible", "RDH")],
                             value="LSB", label="Method")
                         stego_password = gr.Checkbox(
                             label="Protect it with a password",

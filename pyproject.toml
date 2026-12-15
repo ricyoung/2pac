@@ -27,6 +27,7 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "cryptography>=44.0",
+    "jpeglib>=1.0",            # JPEG coefficients for --jpeg-adaptive (MPL-2.0)
     "tqdm",
     "humanize",
     "colorama",
@@ -56,6 +57,7 @@ py-modules = [
     "dct_steg",
     "rdh_embedder",
     "adaptive_steg",
+    "jpeg_adaptive_steg",
     "stego_payload",
     "rat_finder",
     "ratfinder",
