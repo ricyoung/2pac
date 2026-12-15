@@ -282,7 +282,8 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── tests/                  # pytest suite (run: python -m pytest -q), also run by CI
 ├── pyproject.toml          # Package definition: `pip install .`
 ├── requirements.txt        # Pinned runtime dependencies (used by the Space)
-└── requirements-dev.txt    # ... plus pytest
+├── requirements-dev.txt    # ... plus pytest
+└── static/fonts/           # The web app's display font (SIL Open Font License)
 ```
 
 ---
@@ -332,6 +333,12 @@ forensics, teaching and private communication are not restricted.
 Because it restricts use, this is not an open-source license as the Open Source Initiative
 defines the term. Version 2.0.0 and earlier were labelled MIT; this license applies from
 version 2.0.1.
+
+The display font in the web app, Barlow Condensed, is served from `static/fonts` under the
+SIL Open Font License ([static/fonts/OFL.txt](static/fonts/OFL.txt)).
+
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, see
+[SECURITY.md](SECURITY.md).
 
 ## About
 

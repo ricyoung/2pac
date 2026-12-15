@@ -1744,12 +1744,24 @@ theme = gr.themes.Base(
     prose_header_text_weight="600",
 )
 
-APP_HEAD = (
-    '<link rel="preconnect" href="https://fonts.googleapis.com">'
-    '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
-    '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?'
-    'family=Barlow+Condensed:wght@500;600;700&display=swap">'
-)
+# The display face, Barlow Condensed (SIL Open Font License, static/fonts/OFL.txt),
+# is served by the app itself, so visitors' browsers make no request to a font
+# service.
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'fonts')
+gr.set_static_paths(paths=[FONT_DIR])
+
+
+def _font_faces():
+    faces = []
+    for weight in (500, 600, 700):
+        path = os.path.join(FONT_DIR, f'barlow-condensed-{weight}.woff2')
+        faces.append("@font-face { font-family: 'Barlow Condensed'; font-style: normal; "
+                     f"font-weight: {weight}; font-display: swap; "
+                     f"src: url('gradio_api/file={path}') format('woff2'); }}")
+    return '<style>' + ' '.join(faces) + '</style>'
+
+
+APP_HEAD = _font_faces()
 
 APP_CSS = """
 .gradio-container {

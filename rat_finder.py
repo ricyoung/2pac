@@ -6,7 +6,7 @@ This tool is designed to detect potential steganography in images.
 It's part of the 2PAC toolkit but focused on security aspects.
 
 Author: Richard Young
-License: MIT
+License: 2PAC OpenRAIL-S (see LICENSE)
 """
 
 import os

@@ -8,7 +8,7 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Run from a checkout only; not part of the installed package.
-NOT_PACKAGED = {'app', 'create_samples', '2pac', 'find_bad_images'}
+NOT_PACKAGED = {'app', '2pac', 'find_bad_images'}
 
 
 def _read(name):
@@ -85,6 +85,9 @@ def test_license_is_declared_the_same_everywhere():
     assert 'blob/main/LICENSE' in _read('CITATION.cff')
     for name in ('README.md', 'docs/rat_finder.md'):
         assert 'MIT License' not in _read(name)
+    # Nor the header of any module.
+    for path in glob.glob(os.path.join(ROOT, '*.py')):
+        assert not re.search(r'^License: MIT', _read(os.path.basename(path)), re.M), path
 
 
 def test_citation_version_matches_the_package():

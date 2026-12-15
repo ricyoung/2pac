@@ -32,9 +32,9 @@ jobs:
           # historical binary files that HF rejects
           git checkout --orphan hf-sync
           # Hugging Face takes binary files only through LFS: the learned
-          # detector's weights (learned_detector/*.npz) go that way.
+          # detector's weights (learned_detector/*.npz) and the fonts go that way.
           git lfs install --local
-          git lfs track "*.npz"
+          git lfs track "*.npz" "*.woff2"
           git add -A
           # The Space only runs app.py: leave out tests, CI config and
           # development files.
