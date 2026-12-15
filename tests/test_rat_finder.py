@@ -365,14 +365,29 @@ def camera_like_cover(tmp_path_factory):
     return path
 
 
-def _embed_fraction(cover, out, fraction, **kwargs):
+def _embed_fraction(cover, out, fraction, seed=0, **kwargs):
+    """Hide an encrypted payload filling ``fraction`` of the capacity.
+
+    The payload bytes and the encryption's salt and nonce come from a seeded
+    generator, so each test sees the same image every run. With fresh
+    randomness, the chi-square run estimate for a 0.6 payload fell below 0.3
+    in 2 of 1,000 trials: its statistic is cumulative, so a chance upward
+    drift lasts for many checkpoints in a row. That is how the detector
+    behaves; a unit test should not fail on it at random.
+    """
+    from unittest import mock
+    import stego_payload
     emb = StegEmbedder()
     cap = emb.calculate_capacity(Image.open(cover))
+    rng = np.random.default_rng(seed)
+
+    def seeded_bytes(n):
+        return rng.integers(0, 256, n, dtype=np.uint8).tobytes()
+
     # Encrypted, incompressible payload = random bits, like real hidden data
-    import os
-    import stego_payload
-    blob = stego_payload.Payload(stego_payload.KIND_FILE, os.urandom(int(cap * fraction) - 48), 'x.bin')
-    ok, msg, _ = emb.embed_data(cover, blob, out, password='bench', **kwargs)
+    blob = stego_payload.Payload(stego_payload.KIND_FILE, seeded_bytes(int(cap * fraction) - 48), 'x.bin')
+    with mock.patch.object(stego_payload.os, 'urandom', seeded_bytes):
+        ok, msg, _ = emb.embed_data(cover, blob, out, password='bench', **kwargs)
     assert ok, msg
     return out
 
