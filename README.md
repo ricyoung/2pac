@@ -113,7 +113,7 @@ After `pip install .` the same commands are available as `2pac ...` and `ratfind
 - **Older images:** images made with earlier versions of 2PAC (XOR "encryption", fixed scatter order) still extract. XOR-protected text is shown with a warning, because that scheme is weak and cannot detect tampering. `2pac upgrade` re-hides such an image in the current format and overwrites the old payload
 - 1–4 bits per channel: 1 is invisible, 4 gives more capacity but is visible in smooth areas
 - A 1000×1000 image with 1 bit/channel hides ~375 KB
-- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching and adaptive mode defeat all four structural detectors on photographs. Neither has been tested against machine-learning steganalysers, which are the real threat to ±1 embedding: keep the payload small relative to the image
+- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching and adaptive mode defeat all four structural detectors on photographs, but not RAT Finder's learned detector at larger payloads: see [benchmarks/README.md](benchmarks/README.md) for how often each method is caught at each payload. Keep the payload small relative to the image
 
 What does 375 KB of text look like?
 
@@ -132,7 +132,7 @@ So a single 1000×1000 photo can hide roughly a full novel's worth of text. A 4K
 
 RAT Finder detects two kinds of image problems:
 
-**Steganography detection:** twelve forensic techniques. Five of them decide the verdict; the rest add context.
+**Steganography detection:** thirteen forensic techniques. Five of them decide the verdict; the rest add context.
 
 | Technique | What it detects | Role |
 |---|---|---|
@@ -143,11 +143,12 @@ RAT Finder detects two kinds of image problems:
 | **2PAC DCT lattice** | DCT mode leaves three coefficients per block on multiples of 12. Encryption hides what the bits say, not that they sit on the lattice, so this finds DCT payloads with or without a password and estimates their size | Verdict |
 | **RS analysis** | Regular/Singular groups under F₁/F₋₁ flipping, solved for the embedding rate (Fridrich, Goljan & Du 2001) | Corroboration |
 | **Sample Pair Analysis** | Adjacent-pair trace sets, solved for the embedding rate (Dumitrescu, Wu & Wang 2003) | Corroboration |
+| **Learned detector** (`--learned`, opt-in) | A classifier trained on photographs to tell the ±1 noise of LSB matching and adaptive hiding from a camera's own: rich-model residual features (after Fridrich & Kodovský 2012, with cross-channel counts for colour after Goljan, Fridrich & Cogranne 2014) and an ensemble of Fisher linear discriminants (Kodovský, Fridrich & Holub 2012). Two models: greyscale (trained on BOSSbase) and colour (DIV2K). Not run on JPEG files | Raises the score, never decides |
 | Histogram, channel noise, file size, metadata markers, ELA | Older heuristics | Context only |
 
 `--sensitivity` sets how small a payload gets flagged: **high** ≈3% of capacity, **medium** ≈5%, **low** ≈10%. Higher sensitivity flags more and gives more false positives.
 
-**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* with a password, and JPEG-domain tools (F5, J-UNIWARD...), need deep-learning steganalysers (e.g. SRNet) trained on a large photo corpus such as BOSSbase or ALASKA2; RAT Finder does not include one. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
+**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* and adaptive hiding are seen only by the opt-in learned detector, and JPEG-domain tools (F5, J-UNIWARD, 2PAC's `--jpeg-adaptive`) by nothing here. The learned detector is opt-in because, like every learned steganalyser, it is reliable only on photos like the ones it was trained on: on held-back photos from its training sources it flags about 1% of clean ones, but the colour model flags every one of the 24 scanned-film Kodak photos (film grain looks like hidden noise to it), and the greyscale model flags nearly half of clean colour photos. See [benchmarks/README.md](benchmarks/README.md) for the measurements. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
 
 How the two new tests were checked: every 2PAC payload hidden without a password was identified (LSB at 1–4 bits, scattered or not, DCT, RDH) and none hidden with one; the DCT lattice test found 52 of 60 password-or-not DCT payloads in PNG output and 43 of 60 after a JPEG re-save; neither test fired on 592 unrelated images or on 5,460 clean JPEGs covering every quality from 10 to 100, single and double compressed.
 
@@ -166,6 +167,9 @@ How the two new tests were checked: every 2PAC payload hidden without a password
 # Detect steganography (exit code 1 = suspicious)
 python ratfinder.py detect suspicious.png
 python ratfinder.py detect ./downloads --sensitivity high --workers 8
+
+# Also run the learned detector (sees LSB matching and adaptive hiding; never decides alone)
+python ratfinder.py detect suspicious.png --learned
 
 # Check a single image for corruption
 python ratfinder.py check broken.jpg --check-visual
@@ -254,6 +258,8 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── rdh_embedder.py         # Reversible data hiding engine (histogram shifting)
 ├── dct_steg.py             # DCT/QIM engine (JPEG-robust)
 ├── rat_finder.py           # Detection: WS, chi-square, RS, SPA, tool signatures, DCT lattice
+├── learned_detector/       # Opt-in learned detector: rich-model features, FLD ensemble, weights
+├── benchmarks/             # BOSSbase benchmark and the scripts that train the learned detector
 ├── find_bad_images/        # Image corruption scanner
 │   ├── config.py           # Format definitions
 │   ├── security.py         # File validation, path traversal prevention
@@ -287,7 +293,7 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ### Detection Improvements
 
-- **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) catch LSB matching and adaptive/JPEG-domain embedding that structural tests miss. They need a labelled corpus of tens of thousands of photos to train and validate, which is why none ships here yet
+- **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) are more accurate than the rich-model ensemble RAT Finder ships, and a JPEG-domain model would cover F5, J-UNIWARD and `--jpeg-adaptive`. They need a GPU and tens of thousands of photos from many sources to train, and still suffer from the same mismatch between training photos and the photos they are used on
 - **Calibration-based analysis** - Compare the image against a recalibrated version to detect subtle manipulation
 - **Compression-resilient detection** - Methods that still detect steganography even after the image has been re-compressed or resized
 

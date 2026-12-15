@@ -962,6 +962,9 @@ def compare_methods(image, secret_text, amount=COMPARE_AMOUNTS[0]):
     cover_path = None
     try:
         cover_path = _save_numpy_image(image)
+        # The learned detector only means something on photos it judges clean.
+        cover_learned = rat_finder.check_learned(cover_path)
+        use_learned = 'score' in cover_learned[2] and not cover_learned[0]
         gallery, rows, found_by = [], [], []
         for method in HIDE_METHODS:
             out_path = None
@@ -977,12 +980,18 @@ def compare_methods(image, secret_text, amount=COMPARE_AMOUNTS[0]):
                     stego = np.array(img.convert('RGB'))
                 plate, changed, total = change_plate(image, stego)
                 smooth = _smooth_share(image, stego)
-                flagged, score, details = rat_finder.analyze_image(out_path, sensitivity='medium')
+                flagged, score, details = rat_finder.analyze_image(out_path, sensitivity='medium',
+                                                                   learned=use_learned)
                 deciders = [SIGNAL_LABELS.get(k, k) for k in rat_finder.STRONG_SIGNALS
                             if isinstance(details.get(k), dict) and details[k].get('suspicious')]
                 if flagged:
                     found_by.append(f"**{method}** (by {', '.join(deciders)})")
-                verdict = _badge('Found', 'red') if flagged else _badge('Not found', 'green')
+                if flagged:
+                    verdict = _badge('Found', 'red')
+                elif (details.get('learned_analysis') or {}).get('suspicious'):
+                    verdict = _badge('Suspected', 'yellow')
+                else:
+                    verdict = _badge('Not found', 'green')
                 survives = 'yes' if _survives_jpeg(method, out_path, payload) else 'no'
                 rows.append(f"| {method} | {changed:,} ({_share(changed, total)}) | "
                             f"{smooth * 100:.0f}% | {verdict} {score:.0f} | {survives} |")
@@ -997,6 +1006,9 @@ def compare_methods(image, secret_text, amount=COMPARE_AMOUNTS[0]):
         else:
             summary += "RAT Finder found none of them at this size."
         summary += scaled
+        if 'score' in cover_learned[2] and not use_learned:
+            summary += (" The learned detector reacts to your original photo too, so it was left "
+                        "out: on this photo its results would mean nothing.")
         table = "\n".join([
             "| Method | Changed | In smooth areas | RAT Finder | Survives JPEG |",
             "|---|---|---|---|---|",
@@ -1006,8 +1018,9 @@ def compare_methods(image, secret_text, amount=COMPARE_AMOUNTS[0]):
                  "from the top, so their share depends on what is at the top: here, often sky. "
                  "*Survives JPEG* is measured: the result is saved as a JPEG at "
                  "quality 95, decoded and read again. RAT Finder runs at medium sensitivity. Its "
-                 "statistical tests are built for LSB replacement, so *Not found* for the other "
-                 "methods is a limit of the detector, not proof the data is safe.")
+                 "statistical tests are built for LSB replacement; *Suspected* means only its "
+                 "learned detector reacted (it judged your original photo clean). "
+                 "*Not found* is a limit of the detector, not proof the data is safe.")
         return gallery, f"{summary}\n\n{table}\n\n{notes}"
     except Exception as e:
         return [], f"{_badge('Error', 'red')} {str(e)}"
@@ -1146,6 +1159,7 @@ SIGNAL_LABELS = {
     'visual_noise_analysis': 'Channel noise',
     'histogram_analysis': 'Histogram',
     'ela_analysis': 'Error level analysis',
+    'learned_analysis': 'Learned detector (±1 noise)',
 }
 
 
@@ -1166,6 +1180,10 @@ def _signal_note(key, details):
             return (f"about {details.get('estimated_payload_bytes', 0):,} bytes in the first "
                     f"{details['payload_blocks']:,} blocks")
         return details.get('note', '')
+    if key == 'learned_analysis':
+        if 'score' in details:
+            return f"score {details['score']:.2f}, limit {details['limit']:.2f}"
+        return details.get('note', '')
     if key == 'trailing_data_analysis':
         return f"{details.get('appended_bytes', 0):,} bytes appended"
     if key == 'metadata_analysis' and details.get('suspicious_markers'):
@@ -1176,14 +1194,25 @@ def _signal_note(key, details):
 DETECT_LIMITS = (
     "**What this cannot see.** The statistical tests measure LSB *replacement*. Signatures "
     "identify 2PAC payloads hidden without a password, 2PAC DCT and reversible images, and "
-    "readable text left by simple LSB tools. Data hidden with a password using LSB matching "
-    "or adaptive embedding, and JPEG-domain tools such as F5 or J-UNIWARD, need "
-    "machine-learning steganalysis trained on a photo corpus, which this tool does not "
-    "include. A clean result is not proof that nothing is there."
+    "readable text left by simple LSB tools. Data hidden with LSB matching or adaptive "
+    "embedding is seen only by the learned detector, which is off unless you tick it. "
+    "JPEG-domain hiding (F5, J-UNIWARD, 2PAC's Adaptive JPEG) goes unseen. A clean result is "
+    "not proof that nothing is there."
 )
 
 
-def detect_stego(file_obj, sensitivity):
+LEARNED_NOTE = (
+    "**About the learned detector.** It was trained on two photo collections (greyscale "
+    "BOSSbase photos and colour DIV2K photos) to tell the faint ±1 noise of LSB matching and "
+    "adaptive hiding from a camera's own. On photos like those it catches about 60% of hidden "
+    "data and reacts to about 1 clean photo in 100. On other kinds of image it can be badly "
+    "wrong: it reacts to every scanned-film photo we tried, because film grain looks like "
+    "hidden noise to it. It is not run on JPEG files. Treat a reaction as a reason to look "
+    "closer, not as a finding."
+)
+
+
+def detect_stego(file_obj, sensitivity, learned=False):
     path = _file_path(file_obj)
     if not path:
         return None, None, "Choose an image to analyse."
@@ -1193,7 +1222,8 @@ def detect_stego(file_obj, sensitivity):
 
     try:
         sens = slider_to_sensitivity(sensitivity)
-        is_suspicious, confidence, details = rat_finder.analyze_image(path, sensitivity=sens)
+        is_suspicious, confidence, details = rat_finder.analyze_image(path, sensitivity=sens,
+                                                                     learned=bool(learned))
         if 'error' in details:
             return _preview(path), None, f"{_badge('Error', 'red')}\n\n{details['error']}"
 
@@ -1203,7 +1233,11 @@ def detect_stego(file_obj, sensitivity):
             verdict = _verdict('Hidden data likely', 'red', confidence,
                                'Flagged by: ' + ', '.join(flagged) + '.')
         elif confidence >= 40:
+            learned = (details.get('learned_analysis') or {}).get('suspicious')
             verdict = _verdict('Inconclusive', 'yellow', confidence,
+                               'The learned detector reacted. It can see ±1 hiding that the '
+                               'deciding tests cannot, but it also reacts to about 1 clean '
+                               'photo in 100.' if learned else
                                'Some tests reacted, but none of the ones that decide.')
         else:
             verdict = _verdict('No hidden data detected', 'green', confidence,
@@ -1233,7 +1267,7 @@ def detect_stego(file_obj, sensitivity):
                 f"{_signal_note(key, result.get('details'))} |"
             )
         lines.extend(["", f"Sensitivity: **{sens}**. The other tests only shape the score.", "",
-                      DETECT_LIMITS])
+                      LEARNED_NOTE if learned else DETECT_LIMITS])
 
         ela_img = None
         if path.lower().endswith(('.jpg', '.jpeg', '.jfif')):
@@ -1532,8 +1566,8 @@ Text or any file can be hidden. It is compressed first when that makes it smalle
 HOW_DETECTION_WORKS = """
 ## How RAT Finder decides
 
-It runs twelve tests. Five of them can decide the verdict on their own; the others only add
-to the score.
+It runs twelve tests, thirteen if you tick the learned detector. Five of them can decide the
+verdict on their own; the others only add to the score.
 
 | Test | What it looks for | Role |
 |---|---|---|
@@ -1544,6 +1578,7 @@ to the score.
 | DCT lattice | Frequency coefficients sitting on the grid 2PAC's DCT mode snaps them to | Decides |
 | RS analysis | How pixel groups respond to two kinds of bit flips (Fridrich, Goljan and Du 2001) | Supports |
 | Sample pair analysis | Statistics of neighbouring pixel pairs (Dumitrescu, Wu and Wang 2003) | Supports |
+| Learned detector (when ticked) | A classifier trained on thousands of photos to recognise the faint ±1 noise of LSB matching and adaptive hiding | Raises the score, never decides |
 | Histogram, channel noise, file size, metadata, error level analysis | Older rules of thumb | Context only |
 
 Sensitivity sets how small a payload gets flagged: about 3% of capacity on high, 5% on
@@ -1552,11 +1587,14 @@ medium, 10% on low.
 ## What it cannot see
 
 The statistical tests measure LSB *replacement*, the most common technique. Data hidden with
-a password using LSB matching or adaptive embedding changes values by ±1 in a way those
-tests are blind to, and JPEG-domain tools such as F5 or J-UNIWARD work on data this tool does
-not read. Catching those reliably takes a neural network trained on a large photo corpus,
-such as SRNet. A clean result is not proof that nothing is there, and a high score is a
-reason to look closer, not proof either.
+LSB matching or adaptive embedding changes values by ±1 in a way those tests are blind to.
+Only the learned detector sees it, and only on photos like the ones it learned from: on
+those it catches about 60% of hidden data and reacts to about 1 clean photo in 100, but it
+reacts to every scanned-film photo we tried, because film grain looks like hidden noise to
+it. That is why it is off unless you tick it and never decides on its own. JPEG-domain tools
+such as F5, J-UNIWARD and 2PAC's own Adaptive JPEG work on data no test here reads. A clean
+result is not proof that nothing is there, and a high score is a reason to look closer, not
+proof either.
 
 ## What is not in here, and why
 
@@ -1564,10 +1602,11 @@ reason to look closer, not proof either.
   hides data in the choices an AI model makes while it generates text or an image, and can
   be provably undetectable. Both sides need the same model, so it cannot hide anything in a
   photo you already have.
-- **Adaptive JPEG methods** (J-UNIWARD, UERD) edit the coefficients stored inside a JPEG
-  file. The image library used here does not expose them.
-- **Deep-learning detectors** need trained weights and a GPU to be useful. Shipping an
-  untrained or toy model would give answers that look confident and mean nothing.
+- **Deep-learning detectors** (SRNet and the EfficientNet models of the ALASKA2 contest) are
+  more accurate than the learned detector here, but need a GPU and far more training photos,
+  from many cameras, to be trusted outside the collection they learned from.
+- **A detector for JPEG-domain hiding.** It would need its own model, trained on JPEG
+  coefficients.
 """
 
 HOW_VALIDATION_WORKS = """
@@ -1993,6 +2032,10 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                         det_tail = gr.Button("Data after the end", size="sm", min_width=90)
                     det_sens = gr.Slider(1, 10, value=5, step=1, label="Sensitivity",
                                          info="Higher flags smaller payloads and raises more false alarms.")
+                    det_learned = gr.Checkbox(
+                        value=False, label="Also run the learned detector",
+                        info="Sees LSB matching and adaptive hiding, but is only reliable on "
+                             "photos like the ones it was trained on. It never decides alone.")
                     det_btn = gr.Button("Analyse", variant="primary")
                     with gr.Row():
                         det_orig = gr.Image(label="The image", height=200, format="png",
@@ -2006,14 +2049,14 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     det_out = gr.Markdown("The verdict and the result of each test appear here.",
                                           elem_classes="tp-wide")
 
-            def _detect_ui(file_obj, sensitivity):
-                image, ela, report = detect_stego(file_obj, sensitivity)
+            def _detect_ui(file_obj, sensitivity, learned):
+                image, ela, report = detect_stego(file_obj, sensitivity, learned)
                 return image, gr.update(value=ela, visible=ela is not None), report
 
             det_clean.click(fn=sample_clean_file, outputs=[det_in], api_visibility="private")
             det_lsb.click(fn=sample_lsb_stego_file, outputs=[det_in], api_visibility="private")
             det_tail.click(fn=sample_appended_data_file, outputs=[det_in], api_visibility="private")
-            det_btn.click(fn=_detect_ui, inputs=[det_in, det_sens],
+            det_btn.click(fn=_detect_ui, inputs=[det_in, det_sens, det_learned],
                           outputs=[det_orig, det_ela, det_out], api_name="detect")
 
         with gr.Tab("Check files", id="check"):

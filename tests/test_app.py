@@ -170,6 +170,14 @@ class TestDetectorReport:
         assert 'Hidden data likely' in report
         assert 'Known tool signatures' in report and '2PAC LSB payload' in report
 
+    def test_learned_detector_runs_only_when_ticked(self):
+        path = app.sample_clean_file()
+        plain = app.detect_stego(path, 5)[2]
+        assert 'Learned detector' not in plain and 'off unless you tick it' in plain
+        report = app.detect_stego(path, 5, True)[2]
+        assert 'Learned detector (±1 noise)' in report and 'About the learned detector' in report
+        assert 'score ' in report and 'limit ' in report
+
     def test_recovered_text_cannot_inject_markdown(self, tmp_path):
         rng = np.random.default_rng(5)
         rgb = rng.integers(0, 256, (96, 96, 3), dtype=np.uint8)
@@ -483,6 +491,12 @@ class TestCompare:
         changed = {name: int(rows[name].split('|')[2].split('(')[0].replace(',', ''))
                    for name in ('LSB', 'LSB matching', 'Adaptive')}
         assert changed['Adaptive'] < 0.6 * changed['LSB matching']
+
+    def test_learned_detector_is_left_out_when_the_original_trips_it(self, monkeypatch):
+        monkeypatch.setattr(app.rat_finder, 'check_learned',
+                            lambda path, sensitivity='medium': (True, 80.0, {'score': 3, 'limit': 1}))
+        _, md = app.compare_methods(None, 'a short note', app.COMPARE_AMOUNTS[0])
+        assert 'reacts to your original photo too' in md and 'Suspected' not in md.split('|---')[1]
 
     def test_small_message_and_jpeg_survival_are_measured(self):
         gallery, md = app.compare_methods(None, 'a short note', app.COMPARE_AMOUNTS[0])

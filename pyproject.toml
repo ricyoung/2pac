@@ -50,7 +50,7 @@ Demo = "https://huggingface.co/spaces/richardyoung/2pac"
 License = "https://github.com/ricyoung/2pac/blob/main/LICENSE"
 
 [tool.setuptools]
-packages = ["find_bad_images"]
+packages = ["find_bad_images", "learned_detector"]
 py-modules = [
     "twopac_cli",
     "steg_embedder",
@@ -63,6 +63,9 @@ py-modules = [
     "ratfinder",
     "twopac_utils",
 ]
+
+[tool.setuptools.package-data]
+learned_detector = ["*.npz"]
 
 [tool.setuptools.dynamic]
 version = { attr = "find_bad_images.config.VERSION" }
