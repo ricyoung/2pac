@@ -222,6 +222,8 @@ python app.py                       # Browser UI at http://localhost:7860
 pip install .
 ```
 
+Releases are published to PyPI as `twopac` (`pip install twopac`, or `pip install "twopac[web]"` for the browser UI) and archived on Zenodo with a DOI; `docs/releasing.md` explains how a release is made.
+
 `requirements.txt` pins exact versions; `requirements-dev.txt` adds pytest. Dependabot proposes updates for both the Python packages and the GitHub Actions, which are pinned to commit hashes.
 
 Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.space)
