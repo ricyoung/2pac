@@ -1114,7 +1114,7 @@ STRONG_SIGNALS = ('weighted_stego_analysis', 'lsb_analysis', 'trailing_data_anal
 # Corroborating structural estimators (biased on natural images).
 STRUCTURAL_SIGNALS = ('rs_analysis', 'sample_pair_analysis')
 # The learned detector: the only test that sees ±1 embedding, but trained on
-# one kind of photo and wrong about 1 in 100 clean ones even there, so it
+# one kind of photo and wrong about 2 in 100 clean ones even there, so it
 # raises the score (to 'inconclusive' when it reacts strongly) and never
 # decides on its own.
 LEARNED_SIGNALS = ('learned_analysis',)

@@ -28,7 +28,8 @@ This module has the two halves of such a detector, in plain numpy:
 
 Two sets of weights ship: ``model_grey.npz`` for greyscale images, trained
 on the BOSSbase 1.01 photo set, and ``model_colour.npz`` for colour images,
-trained on DIV2K photographs, both with data hidden by 2PAC itself.
+trained on photographs from Pexels (free to use and modify under the Pexels
+licence), both with data hidden by 2PAC itself.
 ``benchmarks/train_learned_detector.py`` rebuilds them and
 ``benchmarks/README.md`` reports how well they work. A model trained on one
 kind of photo misjudges another (the greyscale model flags nearly half of

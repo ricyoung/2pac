@@ -17,12 +17,18 @@ The test half is never used here; benchmarks/run_benchmark.py measures the
 model on it.
 
 Colour model (model_colour.npz): the same, on 512 x 512 crops (up to six per
-photo) of a folder of colour photographs, DIV2K's 800 training photos for the
-shipped weights. Every crop of one photo stays on the same side of each
-split, so the limits are set on photos the model has never seen.
+photo) of a folder of colour photographs (.png or .jpg, searched recursively).
+Each photo is first shrunk by a whole-number factor until its short side is
+about 1024 pixels; a JPEG is always shrunk at least 2x, which wipes out its
+8 x 8 compression traces. The shipped weights were trained on 2,016 photos
+from Pexels (free to use and modify under the Pexels licence), the 0_0-3.zip
+part of the opendiffusionai/pexels-photos-janpf collection on Hugging Face.
+Every crop of one photo stays on the same side of each split, so the limits
+are set on photos the model has never seen.
 
     python benchmarks/train_learned_detector.py --boss /path/to/BOSSbase_1.01
-    python benchmarks/train_learned_detector.py --photos /path/to/DIV2K_train_HR
+    python benchmarks/train_learned_detector.py --photos /path/to/pexels \
+        --name "2,016 Pexels photos (opendiffusionai/pexels-photos-janpf, 0_0-3.zip)"
 """
 import glob
 import argparse
@@ -45,11 +51,27 @@ CROP = 512
 CROPS_PER_PHOTO = 6
 
 
+PHOTO_TYPES = ('*.png', '*.jpg', '*.jpeg')
+TARGET_SIDE = 1024          # photos are shrunk until their short side is about this
+
+
+def _shrink_factor(size, is_jpeg):
+    """Whole-number factor a photo is shrunk by before cropping. A JPEG is always
+    shrunk at least 2x: averaging 2 x 2 blocks wipes out its 8 x 8 compression
+    traces, which the model must not learn to read as a sign of clean photos."""
+    factor = max(1, min(size) // TARGET_SIDE)
+    return max(factor, 2) if is_jpeg else factor
+
+
 def _crops(path):
     """Up to CROPS_PER_PHOTO non-overlapping CROP x CROP pieces of a colour photo."""
     from PIL import Image
     with Image.open(path) as img:
-        pixels = np.asarray(img.convert('RGB'))
+        img = img.convert('RGB')
+        factor = _shrink_factor(img.size, path.lower().endswith(('.jpg', '.jpeg')))
+        if factor > 1:
+            img = img.reduce(factor)
+        pixels = np.asarray(img)
     h, w = pixels.shape[:2]
     rows, cols = h // CROP, w // CROP
     top, left = (h - rows * CROP) // 2, (w - cols * CROP) // 2
@@ -58,27 +80,11 @@ def _crops(path):
     return pieces[:CROPS_PER_PHOTO]
 
 
-def _crop_count(path):
-    from PIL import Image
-    with Image.open(path) as img:
-        w, h = img.size
-    return min(CROPS_PER_PHOTO, (h // CROP) * (w // CROP))
-
-
-def _load(source, item):
-    """The cover pixels for one job: a BOSSbase photo, or one crop of a colour photo."""
-    if isinstance(item, tuple):
-        path, crop = item
-        return _crops(path)[crop]
-    return common.load(source, item)
-
-
-def _pair(args):
-    source, item, group, seed = args
+def _pair(pixels, group, seed):
+    """One (group, jpeg quality, method, bpp, cover features, stego features) row."""
     rng = np.random.default_rng(seed)
     work = common.workdir()
     try:
-        pixels = _load(source, item)
         jpeg = int(rng.integers(70, 96)) if rng.random() < 0.5 else 0
         if jpeg:
             pixels = common.jpeg_round_trip(pixels, jpeg)
@@ -92,6 +98,15 @@ def _pair(args):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _job(args):
+    """The rows for one photo: a BOSSbase photo (``item`` is its number), or
+    every crop of a colour photo (``item`` is its path), decoded once."""
+    source, item, group, seed = args
+    if isinstance(item, str):
+        return [_pair(crop, group, seed + k) for k, crop in enumerate(_crops(item))]
+    return [_pair(common.load(source, item), group, seed)]
+
+
 def extract(jobs, cache, workers):
     """Features of every (source, item, group, seed) job, cached in ``cache``."""
     if os.path.exists(cache):
@@ -100,11 +115,10 @@ def extract(jobs, cache, workers):
         return {k: z[k] for k in z.files}
     rows, start = [], time.time()
     with Pool(workers) as pool:
-        for n, row in enumerate(pool.imap_unordered(_pair, jobs, chunksize=4), 1):
-            if row is not None:
-                rows.append(row)
+        for n, found in enumerate(pool.imap_unordered(_job, jobs, chunksize=2), 1):
+            rows.extend(row for row in found if row is not None)
             if n % 250 == 0:
-                print(f"  {n}/{len(jobs)} images, {time.time() - start:.0f} s")
+                print(f"  {n}/{len(jobs)} photos, {len(rows)} pairs, {time.time() - start:.0f} s")
     rows.sort(key=lambda r: r[0])
     data = {
         'ids': np.array([r[0] for r in rows]),
@@ -117,6 +131,8 @@ def extract(jobs, cache, workers):
     np.savez_compressed(cache, **data)
     return data
 
+
+CALIBRATION_SHARE = 0.2
 
 # Share of clean photos each sensitivity may flag, on photos the model never saw.
 FALSE_ALARMS = {'low': 0.005, 'medium': 0.01, 'high': 0.05}
@@ -135,16 +151,21 @@ def main():
     parser.add_argument('--out', help='where to save the model (default: the shipped file)')
     parser.add_argument('--workers', type=int, default=os.cpu_count())
     parser.add_argument('--members', type=int, default=51)
+    parser.add_argument('--limit', type=int, help='use at most this many photos (colour mode)')
+    parser.add_argument('--name', help='how to describe the colour photos in the model file')
     args = parser.parse_args()
 
     if args.photos:
         kind = 'colour'
-        paths = sorted(glob.glob(os.path.join(args.photos, '*.png')))
+        paths = sorted(p for pattern in PHOTO_TYPES
+                       for p in glob.glob(os.path.join(args.photos, '**', pattern), recursive=True))
+        if args.limit:
+            paths = paths[:args.limit]
         if not paths:
-            sys.exit(f"No .png photos in {args.photos}")
-        jobs = [(None, (path, k), n, 100_000 + n * CROPS_PER_PHOTO + k)
-                for n, path in enumerate(paths) for k in range(_crop_count(path))]
-        source = f"{len(paths)} colour photos from {os.path.basename(os.path.normpath(args.photos))}"
+            sys.exit(f"No .png or .jpg photos in {args.photos}")
+        jobs = [(None, path, n, 100_000 + n * CROPS_PER_PHOTO) for n, path in enumerate(paths)]
+        source = args.name or (f"{len(paths)} colour photos from "
+                               f"{os.path.basename(os.path.normpath(args.photos))}")
     else:
         kind = 'grey'
         boss = common.boss_dir(args.boss)
@@ -156,12 +177,12 @@ def main():
     print(f"{len(cover)} cover/stego pairs from {len(np.unique(groups))} photos, "
           f"{cover.shape[1]} features")
 
-    # A tenth of the training photos never train the model: they set the score
+    # A fifth of the training photos never train the model: they set the score
     # limits, so the false-alarm rates are measured on unseen photos. Splits
     # are by photo, so crops of one photo never sit on both sides.
     rng = np.random.default_rng(7)
     photos = np.unique(groups)
-    calib = np.isin(groups, photos[rng.random(len(photos)) < 0.1])
+    calib = np.isin(groups, photos[rng.random(len(photos)) < CALIBRATION_SHARE])
     fit_c, fit_s = cover[~calib], stego[~calib]
 
     # Subspace size: chosen on a further held-out tenth of the remaining photos.
@@ -177,8 +198,13 @@ def main():
             best = (err, subspace)
 
     model = ld.Ensemble.train(fit_c, fit_s, members=args.members, subspace=best[1], seed=1)
-    clean = model.scores(cover[calib])
+    # Limits come from the photos without a JPEG history: they score higher
+    # than ones that have one, so a limit set on a mix flags more than its
+    # share of never-compressed photos.
+    pristine = calib & (data['jpeg'] == 0)
+    clean = model.scores(cover[pristine])
     hidden = model.scores(stego[calib])
+    print(f"  limits set on {pristine.sum()} clean images without a JPEG history")
     limits = {name: float(np.quantile(clean, 1 - rate)) for name, rate in FALSE_ALARMS.items()}
     for name, rate in FALSE_ALARMS.items():
         print(f"  {name}: limit {limits[name]:.3f}, flags {(clean > limits[name]).mean():.1%} of "
@@ -186,7 +212,7 @@ def main():
               f"(target {rate:.1%} clean)")
     model.info.update({
         'kind': kind, 'trained_on': source,
-        'pairs': int((~calib).sum()), 'calibration_images': int(calib.sum()),
+        'pairs': int((~calib).sum()), 'calibration_images': int(pristine.sum()),
         'held_out_error': round(float(best[0]), 4),
         'methods': list(TRAIN_METHODS), 'bpp': '0.05-0.5', 'jpeg_share': 0.5,
         'limits': {k: round(v, 4) for k, v in limits.items()},

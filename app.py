@@ -1203,15 +1203,15 @@ DETECT_LIMITS = (
 
 LEARNED_NOTE = (
     "**About the learned detector.** It was trained on two photo collections (greyscale "
-    "BOSSbase photos and colour DIV2K photos) to tell the faint ±1 noise of LSB matching and "
-    "adaptive hiding from a camera's own. Tested on 1,000 BOSSbase photos it never saw, it "
-    "reacted to 3 clean photos in 100, caught about half of LSB matching at 0.2 bits per "
-    "pixel and 85% at 0.4, but under 1 in 10 adaptive payloads up to 0.2 bits per pixel. "
-    "On other kinds of image it can be badly "
-    "wrong: it reacts to every scanned-film photo we tried, because film grain looks like "
-    "hidden noise to it, and to this app's own sample photos, which are drawn by the app, "
-    "not taken with a camera. It is not run on JPEG files. Treat a reaction as a reason to "
-    "look closer, not as a finding."
+    "BOSSbase photos and colour photos from Pexels) to tell the faint ±1 noise of LSB "
+    "matching and adaptive hiding from a camera's own. Tested on 1,000 BOSSbase photos it "
+    "never saw, it reacted to about 2 clean photos in 100, caught about half of LSB matching "
+    "at 0.2 bits per pixel and 80% at 0.4, but under 1 in 20 adaptive payloads up to 0.2 "
+    "bits per pixel. It works best on photos that were a JPEG once, as most photos were. On "
+    "colour photos that never were it can be badly wrong: it reacted to every scanned-film "
+    "photo we tried and to three in four of a set of high-resolution PNG photos, and to this "
+    "app's own sample photos, which are drawn by the app, not taken with a camera. It is "
+    "not run on JPEG files. Treat a reaction as a reason to look closer, not as a finding."
 )
 
 
@@ -1239,8 +1239,8 @@ def detect_stego(file_obj, sensitivity, learned=False):
             learned = (details.get('learned_analysis') or {}).get('suspicious')
             verdict = _verdict('Inconclusive', 'yellow', confidence,
                                'The learned detector reacted. It can see ±1 hiding that the '
-                               'deciding tests cannot, but it also reacts to about 3 clean '
-                               'photo in 100.' if learned else
+                               'deciding tests cannot, but it also reacts to about 2 clean '
+                               'photos in 100.' if learned else
                                'Some tests reacted, but none of the ones that decide.')
         else:
             verdict = _verdict('No hidden data detected', 'green', confidence,
@@ -1593,8 +1593,10 @@ The statistical tests measure LSB *replacement*, the most common technique. Data
 LSB matching or adaptive embedding changes values by ±1 in a way those tests are blind to.
 Only the learned detector sees it, and only on photos like the ones it learned from: on
 1,000 such photos it caught about half of LSB matching at 0.2 bits per pixel, few adaptive
-payloads below 0.4, and reacted to 3 clean photos in 100. It reacts to every scanned-film
-photo we tried, because film grain looks like hidden noise to it. That is why it is off unless you tick it and never decides on its own. JPEG-domain tools
+payloads below 0.4, and reacted to about 2 clean photos in 100. It works best on photos that
+were a JPEG once. On colour photos that never were, it reacted to every scanned-film photo we
+tried and to three in four of a set of high-resolution PNG photos. That is why it is off
+unless you tick it and never decides on its own. JPEG-domain tools
 such as F5, J-UNIWARD and 2PAC's own Adaptive JPEG work on data no test here reads. A clean
 result is not proof that nothing is there, and a high score is a reason to look closer, not
 proof either.

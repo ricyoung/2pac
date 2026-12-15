@@ -2,12 +2,14 @@
 """
 Check the colour model on a folder of colour photos it was not trained on.
 
-The shipped colour model was trained on DIV2K; the shipped report uses the
-24 Kodak photos (lossless PNG scans), a different source, so the false-alarm
-rate here says how the limits hold up away from the training photos. Each
-photo is scored as it is and after a JPEG save at quality 85, then with data
-hidden by LSB matching and adaptive embedding. Larger photos are cut to their
-centre 1000 x 1000 pixels.
+The shipped colour model was trained on Pexels photos; the shipped report uses
+the 24 Kodak photos (lossless PNG scans of film) and 100 DIV2K photos (PNGs),
+different sources, so the false-alarm rate here says how the limits hold up
+away from the training photos. Each photo is scored as it is and after a JPEG
+save at quality 85, then with data hidden by LSB matching and adaptive
+embedding, in the photo as it is and in the photo after the JPEG save (the
+usual case: a photo that was a JPEG, saved as PNG with data hidden in it).
+Larger photos are cut to their centre 1000 x 1000 pixels.
 
     python benchmarks/colour_check.py /path/to/kodak
 """
@@ -51,13 +53,16 @@ def main():
     try:
         for path in paths:
             pixels = _load(path)
+            was_jpeg = common.jpeg_round_trip(pixels, 85)
             scores.setdefault('Clean photo', []).append(ld.score(pixels))
             scores.setdefault('Clean photo that was a JPEG (quality 85)', []).append(
-                ld.score(common.jpeg_round_trip(pixels, 85)))
-            for method, bpp in CASES:
-                stego = common.embed(pixels, method, bpp, rng, work)
-                if stego is not None:
-                    scores.setdefault(f'{method}, {bpp} bits per value', []).append(ld.score(stego))
+                ld.score(was_jpeg))
+            for cover, label in ((pixels, ''), (was_jpeg, ', in a photo that was a JPEG')):
+                for method, bpp in CASES:
+                    stego = common.embed(cover, method, bpp, rng, work)
+                    if stego is not None:
+                        scores.setdefault(f'{method}, {bpp} bits per value{label}',
+                                          []).append(ld.score(stego))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

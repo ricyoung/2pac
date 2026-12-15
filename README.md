@@ -143,24 +143,24 @@ RAT Finder detects two kinds of image problems:
 | **2PAC DCT lattice** | DCT mode leaves three coefficients per block on multiples of 12. Encryption hides what the bits say, not that they sit on the lattice, so this finds DCT payloads with or without a password and estimates their size | Verdict |
 | **RS analysis** | Regular/Singular groups under F₁/F₋₁ flipping, solved for the embedding rate (Fridrich, Goljan & Du 2001) | Corroboration |
 | **Sample Pair Analysis** | Adjacent-pair trace sets, solved for the embedding rate (Dumitrescu, Wu & Wang 2003) | Corroboration |
-| **Learned detector** (`--learned`, opt-in) | A classifier trained on photographs to tell the ±1 noise of LSB matching and adaptive hiding from a camera's own: rich-model residual features (after Fridrich & Kodovský 2012, with cross-channel counts for colour after Goljan, Fridrich & Cogranne 2014) and an ensemble of Fisher linear discriminants (Kodovský, Fridrich & Holub 2012). Two models: greyscale (trained on BOSSbase) and colour (DIV2K). Not run on JPEG files | Raises the score, never decides |
+| **Learned detector** (`--learned`, opt-in) | A classifier trained on photographs to tell the ±1 noise of LSB matching and adaptive hiding from a camera's own: rich-model residual features (after Fridrich & Kodovský 2012, with cross-channel counts for colour after Goljan, Fridrich & Cogranne 2014) and an ensemble of Fisher linear discriminants (Kodovský, Fridrich & Holub 2012). Two models: greyscale (trained on BOSSbase) and colour (trained on Pexels photos, which are free to use). Not run on JPEG files | Raises the score, never decides |
 | Histogram, channel noise, file size, metadata markers, ELA | Older heuristics | Context only |
 
 `--sensitivity` sets how small a payload gets flagged: **high** ≈3% of capacity, **medium** ≈5%, **low** ≈10%. Higher sensitivity flags more and gives more false positives.
 
-**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* and adaptive hiding are seen only by the opt-in learned detector, and JPEG-domain tools (F5, J-UNIWARD, 2PAC's `--jpeg-adaptive`) by nothing here. The learned detector is opt-in because, like every learned steganalyser, it is reliable only on photos like the ones it was trained on: on 1,000 BOSSbase test photos it flagged 3% of clean ones and caught about half of LSB matching at 0.2 bits per pixel but under a tenth of adaptive payloads that size, while the colour model flags every one of the 24 scanned-film Kodak photos (film grain looks like hidden noise to it), and the greyscale model flags nearly half of clean colour photos. See [benchmarks/README.md](benchmarks/README.md) for the measurements. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
+**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* and adaptive hiding are seen only by the opt-in learned detector, and JPEG-domain tools (F5, J-UNIWARD, 2PAC's `--jpeg-adaptive`) by nothing here. The learned detector is opt-in because, like every learned steganalyser, it is reliable only on photos like the ones it was trained on: on 1,000 BOSSbase test photos it flagged 1.7% of clean ones and caught about half of LSB matching at 0.2 bits per pixel but under a twentieth of adaptive payloads that size. The colour model works best on photos that were a JPEG once, as most photos were: on Kodak and DIV2K photos given a JPEG history it flagged none of the clean ones and, at the medium limit, nearly all payloads of 0.3 bits per value. On colour photos that never were a JPEG it is often wrong: it flags every one of the 24 scanned-film Kodak photos and three in four clean DIV2K photos. The greyscale model flags nearly half of clean colour photos. See [benchmarks/README.md](benchmarks/README.md) for the measurements. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
 
 **Measured on 1,000 BOSSbase photos** the detector never saw ([benchmarks/README.md](benchmarks/README.md)), with every payload encrypted so no marker gives it away:
 
 | Method | Caught at 0.05 / 0.1 / 0.2 / 0.4 bits per pixel | By |
 |---|---|---|
 | LSB | 65% / 95% / 99% / 100% | statistical tests |
-| LSB matching | 7% / 17% / 54% / 85% | learned detector (`--learned`) |
-| Adaptive | 3% / 3% / 8% / 38% | learned detector (`--learned`) |
+| LSB matching | 4% / 10% / 42% / 80% | learned detector (`--learned`) |
+| Adaptive | 2% / 2% / 5% / 34% | learned detector (`--learned`) |
 | Adaptive JPEG | 0.1–0.2% at 0.02–0.1, the same as clean JPEGs | nothing |
 | DCT (its full 0.02) | 98.5% | DCT lattice test |
 
-On the same photos, clean, RAT Finder's verdict flagged 1.0% and the learned detector 3.0%.
+On the same photos, clean, RAT Finder's verdict flagged 1.0% and the learned detector 1.7%.
 
 How the two new tests were checked: every 2PAC payload hidden without a password was identified (LSB at 1–4 bits, scattered or not, DCT, RDH) and none hidden with one; the DCT lattice test found 52 of 60 password-or-not DCT payloads in PNG output and 43 of 60 after a JPEG re-save; neither test fired on 592 unrelated images or on 5,460 clean JPEGs covering every quality from 10 to 100, single and double compressed.
 
