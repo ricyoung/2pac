@@ -23,6 +23,7 @@ from dct_steg import DctStegEmbedder
 from rdh_embedder import RdhEmbedder
 from steg_embedder import StegEmbedder
 from adaptive_steg import AdaptiveStegEmbedder
+from jpeg_adaptive_steg import JpegAdaptiveStegEmbedder
 
 _PROMPT = object()   # --password given without a value
 
@@ -71,13 +72,25 @@ def _refuse_overwrite(path, force):
 
 
 def cmd_hide(args):
-    output = args.output or os.path.splitext(args.image)[0] + '_stego.png'
+    suffix = '.jpg' if args.jpeg_adaptive else '.png'
+    output = args.output or os.path.splitext(args.image)[0] + '_stego' + suffix
+    if args.jpeg_adaptive and not output.lower().endswith(('.jpg', '.jpeg')):
+        print("--jpeg-adaptive writes a JPEG: give --output a .jpg name.", file=sys.stderr)
+        return 1
+    if not args.jpeg_adaptive and output.lower().endswith(('.jpg', '.jpeg')):
+        print("This method writes a PNG: saving it as a JPEG would destroy the hidden data. "
+              "Give --output a .png name, or use --jpeg-adaptive to hide inside a JPEG.",
+              file=sys.stderr)
+        return 1
     if _refuse_overwrite(output, args.force):
         return 1
     password = resolve_password(args.password, confirm=True)
     secret = read_secret(args)
 
-    if args.adaptive:
+    if args.jpeg_adaptive:
+        success, msg, stats = JpegAdaptiveStegEmbedder().embed_data(
+            args.image, secret, output, password=password, quality=args.jpeg_quality)
+    elif args.adaptive:
         success, msg, stats = AdaptiveStegEmbedder().embed_data(args.image, secret, output, password=password)
     elif args.rdh:
         success, msg, stats = RdhEmbedder().embed_data(args.image, secret, output, password=password)
@@ -98,6 +111,8 @@ def cmd_hide(args):
 
 
 def _extract(args, password):
+    if args.jpeg_adaptive:
+        return JpegAdaptiveStegEmbedder().extract_payload(args.image, password=password)
     if args.adaptive:
         return AdaptiveStegEmbedder().extract_payload(args.image, password=password)
     if args.rdh:
@@ -211,6 +226,13 @@ def build_parser():
     p_hide.add_argument('--adaptive', action='store_true',
                         help='Content-adaptive: far fewer changes, placed in texture and noise where '
                              'they hide best. Needs --password; about half of LSB capacity')
+    p_hide.add_argument('--jpeg-adaptive', action='store_true',
+                        help='Content-adaptive inside a JPEG (J-UNIWARD costs): the output is a JPEG '
+                             'and survives copying and uploading as long as nothing recompresses '
+                             'it. Needs --password and the jpeglib package')
+    p_hide.add_argument('--jpeg-quality', type=int, default=90, metavar='Q',
+                        help='With --jpeg-adaptive: quality used when the input is not a JPEG yet '
+                             '(default: 90; a JPEG input keeps its own quality)')
     p_hide.set_defaults(func=cmd_hide)
 
     p_ext = sub.add_parser('extract', help='Extract hidden text or a file from an image')
@@ -225,6 +247,8 @@ def build_parser():
     p_ext.add_argument('--rdh', action='store_true', help='Extract from reversible data hiding image')
     p_ext.add_argument('--restore', help='Save restored original image to this path (RDH only)')
     p_ext.add_argument('--adaptive', action='store_true', help='Extract from a content-adaptive image')
+    p_ext.add_argument('--jpeg-adaptive', action='store_true',
+                       help='Extract from a JPEG made with --jpeg-adaptive')
     p_ext.set_defaults(func=cmd_extract)
 
     p_up = sub.add_parser(
@@ -247,16 +271,18 @@ def build_parser():
 
 
 def _one_method(parser, args):
-    """--adaptive, --dct and --rdh are separate methods; the LSB switches belong to none of them."""
-    chosen = [name for name in ('adaptive', 'dct', 'rdh') if getattr(args, name, False)]
+    """--adaptive, --jpeg-adaptive, --dct and --rdh are separate methods; the LSB
+    switches belong to none of them."""
+    chosen = [name for name in ('adaptive', 'jpeg_adaptive', 'dct', 'rdh') if getattr(args, name, False)]
     if len(chosen) > 1:
-        parser.error('choose one of ' + ', '.join('--' + name for name in chosen))
+        parser.error('choose one of ' + ', '.join('--' + name.replace('_', '-') for name in chosen))
     if chosen:
         clash = [flag for flag, on in (('--scatter', getattr(args, 'scatter', False)),
                                        ('--matching', getattr(args, 'matching', False)),
                                        ('--bits', getattr(args, 'bits', 1) != 1)) if on]
         if clash:
-            parser.error(f"{', '.join(clash)} only apply to plain LSB, not --{chosen[0]}")
+            parser.error(f"{', '.join(clash)} only apply to plain LSB, not "
+                         f"--{chosen[0].replace('_', '-')}")
 
 
 def main(argv=None):

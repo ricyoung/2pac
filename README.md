@@ -17,7 +17,7 @@ license: openrail
 
 You want to put data in - use **2PAC**. You want to catch a RAT - use **RAT Finder**.
 
-**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - a live demo that hides your message in a photo and shows every pixel that changed, plus every tool below in the browser and a builder for copy-paste commands.
+**Try it live:** [Hugging Face Space](https://huggingface.co/spaces/richardyoung/2pac) - a live demo that hides your message in a photo and shows every pixel that changed, a side-by-side comparison of every hiding method (what it changes, whether RAT Finder catches it, whether it survives a JPEG save), plus every tool below in the browser and a builder for copy-paste commands.
 
 ```
 pip install -r requirements.txt
@@ -45,6 +45,7 @@ python ratfinder.py check broken.jpg --check-visual
 | **LSB** | Overwrites the least significant bit(s) of pixel values; invisible to the eye | ~375 KB per megapixel | PNG only |
 | **LSB matching** (`--matching`) | Nudges a pixel ±1 instead of overwriting its bit. Same extraction, but the statistical fingerprint RAT Finder looks for is gone | ~375 KB per megapixel | PNG only |
 | **Adaptive** (`--adaptive`) | Scores every pixel (HILL cost map), then uses syndrome-trellis codes to make the fewest ±1 changes it can, in texture and noise rather than smooth areas. Needs a password | ~187 KB per megapixel | PNG only |
+| **Adaptive JPEG** (`--jpeg-adaptive`) | The same cost-plus-code idea inside a JPEG file: J-UNIWARD costs on the stored luminance DCT coefficients, then syndrome-trellis codes. Input JPEGs keep their quantisation tables; other images are saved as a quality-90 JPEG first. Needs a password | ~60 KB per megapixel | It *is* a JPEG; a re-save or resize erases it |
 | **LSB + Scatter** (`--scatter`) | Spreads the bits over the whole image. With a password the order comes from the password and a random per-image salt | Same as LSB | PNG only |
 | **RDH** (`--rdh`) | Reversible data hiding via histogram shifting; original image perfectly restored. Not covert: the PNG carries the values needed to undo it | Low (depends on histogram peak) | PNG only |
 | **DCT** (`--dct`) | Quantization index modulation of mid-frequency luminance DCT coefficients on JPEG's 8×8 grid | ~1.5 KB per megapixel | PNG, and JPEG re-save at quality ~95 |
@@ -69,6 +70,10 @@ python 2pac.py hide --image photo.png --data "secret" --matching --output out.pn
 # Adaptive: fewest changes, placed where they hide best (password required)
 python 2pac.py hide --image photo.png --data "secret" --password --adaptive --output out.png
 python 2pac.py extract --image out.png --password --adaptive
+
+# Adaptive inside a JPEG: the output is a .jpg (password required)
+python 2pac.py hide --image photo.jpg --data "secret" --password --jpeg-adaptive --output out.jpg
+python 2pac.py extract --image out.jpg --password --jpeg-adaptive
 
 # Scattered over the whole image
 python 2pac.py hide --image photo.png --data "secret" --password --scatter --output out.png
@@ -108,7 +113,7 @@ After `pip install .` the same commands are available as `2pac ...` and `ratfind
 - **Older images:** images made with earlier versions of 2PAC (XOR "encryption", fixed scatter order) still extract. XOR-protected text is shown with a warning, because that scheme is weak and cannot detect tampering. `2pac upgrade` re-hides such an image in the current format and overwrites the old payload
 - 1–4 bits per channel: 1 is invisible, 4 gives more capacity but is visible in smooth areas
 - A 1000×1000 image with 1 bit/channel hides ~375 KB
-- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching and adaptive mode defeat all four structural detectors on photographs. Neither has been tested against machine-learning steganalysers, which are the real threat to ±1 embedding: keep the payload small relative to the image
+- **Detectability:** plain LSB replacement is caught by RAT Finder once the payload reaches a few percent of capacity, scattered or not; scattering only defeats the sequential chi-square attack. LSB matching and adaptive mode defeat all four structural detectors on photographs, but not RAT Finder's learned detector at larger payloads: see [benchmarks/README.md](benchmarks/README.md) for how often each method is caught at each payload. Keep the payload small relative to the image
 
 What does 375 KB of text look like?
 
@@ -127,7 +132,7 @@ So a single 1000×1000 photo can hide roughly a full novel's worth of text. A 4K
 
 RAT Finder detects two kinds of image problems:
 
-**Steganography detection:** twelve forensic techniques. Five of them decide the verdict; the rest add context.
+**Steganography detection:** thirteen forensic techniques. Five of them decide the verdict; the rest add context.
 
 | Technique | What it detects | Role |
 |---|---|---|
@@ -138,11 +143,24 @@ RAT Finder detects two kinds of image problems:
 | **2PAC DCT lattice** | DCT mode leaves three coefficients per block on multiples of 12. Encryption hides what the bits say, not that they sit on the lattice, so this finds DCT payloads with or without a password and estimates their size | Verdict |
 | **RS analysis** | Regular/Singular groups under F₁/F₋₁ flipping, solved for the embedding rate (Fridrich, Goljan & Du 2001) | Corroboration |
 | **Sample Pair Analysis** | Adjacent-pair trace sets, solved for the embedding rate (Dumitrescu, Wu & Wang 2003) | Corroboration |
+| **Learned detector** (`--learned`, opt-in) | A classifier trained on photographs to tell the ±1 noise of LSB matching and adaptive hiding from a camera's own: rich-model residual features (after Fridrich & Kodovský 2012, with cross-channel counts for colour after Goljan, Fridrich & Cogranne 2014) and an ensemble of Fisher linear discriminants (Kodovský, Fridrich & Holub 2012). Two models: greyscale (trained on BOSSbase) and colour (trained on Pexels photos, which are free to use). Not run on JPEG files | Raises the score, never decides |
 | Histogram, channel noise, file size, metadata markers, ELA | Older heuristics | Context only |
 
 `--sensitivity` sets how small a payload gets flagged: **high** ≈3% of capacity, **medium** ≈5%, **low** ≈10%. Higher sensitivity flags more and gives more false positives.
 
-**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* with a password, and JPEG-domain tools (F5, J-UNIWARD...), need deep-learning steganalysers (e.g. SRNet) trained on a large photo corpus such as BOSSbase or ALASKA2; RAT Finder does not include one. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
+**Limits:** the statistical tests are structural detectors for LSB *replacement*, by far the most common technique. The signature tests only know the tools listed above. LSB *matching* and adaptive hiding are seen only by the opt-in learned detector, and JPEG-domain tools (F5, J-UNIWARD, 2PAC's `--jpeg-adaptive`) by nothing here. The learned detector is opt-in because, like every learned steganalyser, it is reliable only on photos like the ones it was trained on: on 1,000 BOSSbase test photos it flagged 1.7% of clean ones and caught about half of LSB matching at 0.2 bits per pixel but under a twentieth of adaptive payloads that size. The colour model works best on photos that were a JPEG once, as most photos were: on Kodak and DIV2K photos given a JPEG history it flagged none of the clean ones and, at the medium limit, nearly all payloads of 0.3 bits per value. On colour photos that never were a JPEG it is often wrong: it flags every one of the 24 scanned-film Kodak photos and three in four clean DIV2K photos. The greyscale model flags nearly half of clean colour photos. See [benchmarks/README.md](benchmarks/README.md) for the measurements. A training-free test for LSB matching (Ker's calibrated histogram characteristic function) was tried and left out: its values for clean and fully loaded photos overlap, so no threshold separates them. A score is a reason to investigate, not proof.
+
+**Measured on 1,000 BOSSbase photos** the detector never saw ([benchmarks/README.md](benchmarks/README.md)), with every payload encrypted so no marker gives it away:
+
+| Method | Caught at 0.05 / 0.1 / 0.2 / 0.4 bits per pixel | By |
+|---|---|---|
+| LSB | 65% / 95% / 99% / 100% | statistical tests |
+| LSB matching | 4% / 10% / 42% / 80% | learned detector (`--learned`) |
+| Adaptive | 2% / 2% / 5% / 34% | learned detector (`--learned`) |
+| Adaptive JPEG | 0.1–0.2% at 0.02–0.1, the same as clean JPEGs | nothing |
+| DCT (its full 0.02) | 98.5% | DCT lattice test |
+
+On the same photos, clean, RAT Finder's verdict flagged 1.0% and the learned detector 1.7%.
 
 How the two new tests were checked: every 2PAC payload hidden without a password was identified (LSB at 1–4 bits, scattered or not, DCT, RDH) and none hidden with one; the DCT lattice test found 52 of 60 password-or-not DCT payloads in PNG output and 43 of 60 after a JPEG re-save; neither test fired on 592 unrelated images or on 5,460 clean JPEGs covering every quality from 10 to 100, single and double compressed.
 
@@ -161,6 +179,9 @@ How the two new tests were checked: every 2PAC payload hidden without a password
 # Detect steganography (exit code 1 = suspicious)
 python ratfinder.py detect suspicious.png
 python ratfinder.py detect ./downloads --sensitivity high --workers 8
+
+# Also run the learned detector (sees LSB matching and adaptive hiding; never decides alone)
+python ratfinder.py detect suspicious.png --learned
 
 # Check a single image for corruption
 python ratfinder.py check broken.jpg --check-visual
@@ -200,6 +221,8 @@ A 1000×1000 image can hide ~375 KB of text this way.
 
 **Adaptive mode** is the approach research steganography has used since HUGO (2010), in two parts. A *cost map* says how risky it is to change each value: 2PAC uses HILL (Li, Wang, Huang and Li, 2014), which is cheap in texture and noise and expensive in smooth areas such as sky. *Syndrome-trellis codes* (Filler, Judas and Fridrich, 2011) then choose a set of ±1 changes that carries the message at close to the lowest total cost. The message is read back as parity checks over the pixels, in an order that comes from the password, so the receiver does not need to know which pixels were changed or what the costs were. Measured on three test photographs against LSB matching with the same message: about half as many changed values, and at low and medium payloads 1–6% of them in the smoother half of the image instead of 50%. The code is implemented in numpy in `adaptive_steg.py` (constraint height 7; a batched Viterbi search over independent 256-bit chunks, about a million cover values per second), and a unit test checks it against brute force on small inputs.
 
+**Adaptive JPEG mode** (`jpeg_adaptive_steg.py`) applies the same idea to the numbers a JPEG file stores: the quantised DCT coefficients of each 8×8 luminance block, read and written with [jpeglib](https://github.com/martinbenes1996/jpeglib) so nothing is decoded and re-encoded. The cost of a ±1 change to a coefficient comes from J-UNIWARD (Holub, Fridrich and Denemark, 2014): the change is turned back into pixels, run through three Daubechies-8 wavelet filters, and weighed against the photo's own wavelet response in the 23×23 pixels it touches. Changes in busy blocks cost little, changes in flat blocks a lot. The colour channels and quantisation tables are left exactly as they were. The payload format (salt, encrypted header, STC-coded body) is the adaptive PNG one. On the test suite's photo, smooth on top and textured below, 1,543 bytes took 4,403 coefficient changes (2.8 hidden bits per change), and 31 of them (0.7%) landed in the smooth half.
+
 **LSB matching** writes the same bits as LSB, but when a pixel's last bit is wrong it adds or subtracts 1 at random instead of flipping the bit. Flipping always swaps 2k↔2k+1, which is exactly the fingerprint the chi-square, RS, SPA and WS detectors measure; ±1 changes don't leave it.
 
 ---
@@ -222,6 +245,8 @@ python app.py                       # Browser UI at http://localhost:7860
 pip install .
 ```
 
+Releases are published to PyPI as `twopac` (`pip install twopac`, or `pip install "twopac[web]"` for the browser UI) and archived on Zenodo with a DOI; `docs/releasing.md` explains how a release is made.
+
 `requirements.txt` pins exact versions; `requirements-dev.txt` adds pytest. Dependabot proposes updates for both the Python packages and the GitHub Actions, which are pinned to commit hashes.
 
 Or use the web UI: [richardyoung-2pac.hf.space](https://richardyoung-2pac.hf.space)
@@ -241,9 +266,12 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── stego_payload.py        # Payload format: AES-256-GCM/Argon2id, files, compression
 ├── steg_embedder.py        # LSB engine (replacement or matching, optional scattering)
 ├── adaptive_steg.py        # Content-adaptive engine (HILL costs + syndrome-trellis codes)
+├── jpeg_adaptive_steg.py   # Adaptive hiding inside JPEG files (J-UNIWARD costs + STCs)
 ├── rdh_embedder.py         # Reversible data hiding engine (histogram shifting)
 ├── dct_steg.py             # DCT/QIM engine (JPEG-robust)
 ├── rat_finder.py           # Detection: WS, chi-square, RS, SPA, tool signatures, DCT lattice
+├── learned_detector/       # Opt-in learned detector: rich-model features, FLD ensemble, weights
+├── benchmarks/             # BOSSbase benchmark and the scripts that train the learned detector
 ├── find_bad_images/        # Image corruption scanner
 │   ├── config.py           # Format definitions
 │   ├── security.py         # File validation, path traversal prevention
@@ -254,7 +282,8 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 ├── tests/                  # pytest suite (run: python -m pytest -q), also run by CI
 ├── pyproject.toml          # Package definition: `pip install .`
 ├── requirements.txt        # Pinned runtime dependencies (used by the Space)
-└── requirements-dev.txt    # ... plus pytest
+├── requirements-dev.txt    # ... plus pytest
+└── static/fonts/           # The web app's display font (SIL Open Font License)
 ```
 
 ---
@@ -263,12 +292,12 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ### Advanced Steganography Methods
 
-2PAC implements LSB replacement, LSB matching, content-adaptive embedding (HILL costs with syndrome-trellis codes), RDH and DCT/QIM embedding. What the current research literature offers beyond that, and what stands in the way of adding it:
+2PAC implements LSB replacement, LSB matching, content-adaptive embedding (HILL costs with syndrome-trellis codes) in PNGs and inside JPEG files (J-UNIWARD costs), RDH and DCT/QIM embedding. What the current research literature offers beyond that, and what stands in the way of adding it:
 
 | Method | How it works | Advantage |
 |---|---|---|
 | **Better cost maps** | Adaptive mode uses HILL. MiPOD (2016) derives costs from a statistical model of the image noise instead of a filter, and S-UNIWARD (2014) uses wavelet residuals. Either would slot into `hill_costs()` without changing the format. | Somewhat harder to detect at the same payload. The gain over HILL is modest, and measuring it needs a steganalysis benchmark this project does not have. |
-| **Adaptive embedding inside JPEG files** | J-UNIWARD and UERD apply the same cost-plus-code idea to the quantised DCT coefficients stored in a JPEG, and newer work makes the result survive recompression (errorless and lattice-based robust schemes, 2023 to 2025). | Works on the format most photos are actually shared in. It needs read/write access to JPEG coefficients, which Pillow does not expose; it would take a dependency such as `jpeglib`. |
+| **JPEG hiding that survives recompression** | `--jpeg-adaptive` is destroyed by a re-save. Errorless and lattice-based robust schemes (2023 to 2025) choose changes that come through a known recompression intact. | Would survive the recompression social networks apply. Each scheme is tied to one quality setting and costs capacity. |
 | **Spread spectrum** | Spreads the hidden signal across the entire image using a pseudo-random noise sequence keyed to a password. The signal is below the noise floor of the image. | Extremely resistant to detection and partially survives lossy compression, cropping, and resizing. Used in digital watermarking. |
 | **Palette-based (GIF/PNG-8)** | For indexed-color images, reorders the color palette or modifies palette entries. The pixel indices don't change - only the color table does. | Works on formats that LSB can't touch. Invisible because the displayed image is identical. |
 | **Wavelet-domain embedding** | Operates on wavelet coefficients instead of DCT blocks. Wavelet transforms capture both frequency and spatial information simultaneously. | Better capacity than DCT with similar detectability. Used in JPEG 2000 and some watermarking standards. |
@@ -277,7 +306,7 @@ The web UI limits uploads to 25 MB and 25 megapixels (`TWOPAC_MAX_FILE_MB`, `TWO
 
 ### Detection Improvements
 
-- **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) catch LSB matching and adaptive/JPEG-domain embedding that structural tests miss. They need a labelled corpus of tens of thousands of photos to train and validate, which is why none ships here yet
+- **Deep learning detectors** - CNN steganalysers (SRNet, EfficientNet models from the ALASKA2 competition) are more accurate than the rich-model ensemble RAT Finder ships, and a JPEG-domain model would cover F5, J-UNIWARD and `--jpeg-adaptive`. They need a GPU and tens of thousands of photos from many sources to train, and still suffer from the same mismatch between training photos and the photos they are used on
 - **Calibration-based analysis** - Compare the image against a recalibrated version to detect subtle manipulation
 - **Compression-resilient detection** - Methods that still detect steganography even after the image has been re-compressed or resized
 
@@ -304,6 +333,12 @@ forensics, teaching and private communication are not restricted.
 Because it restricts use, this is not an open-source license as the Open Source Initiative
 defines the term. Version 2.0.0 and earlier were labelled MIT; this license applies from
 version 2.0.1.
+
+The display font in the web app, Barlow Condensed, is served from `static/fonts` under the
+SIL Open Font License ([static/fonts/OFL.txt](static/fonts/OFL.txt)).
+
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, see
+[SECURITY.md](SECURITY.md).
 
 ## About
 

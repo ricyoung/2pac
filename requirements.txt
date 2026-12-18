@@ -5,6 +5,7 @@ Pillow==13.0.0
 numpy==2.4.6
 scipy==1.17.1
 cryptography==51.0.1   # AES-256-GCM + Argon2id for password-protected payloads
+jpeglib==1.0.2
 tqdm==4.70.1
 humanize==4.17.0
 colorama==0.4.6

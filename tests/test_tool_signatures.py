@@ -244,3 +244,34 @@ class TestVerdict:
         suspicious, _, results = rat_finder.analyze_image(cover, 'high')
         assert not results['tool_signature_analysis']['suspicious']
         assert not results['dct_lattice_analysis']['suspicious']
+
+
+class TestGreyscale:
+    """Greyscale photos stay greyscale, and the signature check still reads them."""
+
+    @pytest.fixture
+    def grey(self, tmp_path):
+        rng = np.random.default_rng(3)
+        g = (np.add.outer(np.arange(128), np.arange(128)) + rng.integers(0, 24, (128, 128)))
+        path = str(tmp_path / 'grey.png')
+        Image.fromarray(np.clip(g, 0, 255).astype(np.uint8), 'L').save(path)
+        return path
+
+    def test_open_payload_found_in_greyscale(self, grey, tmp_path):
+        out = str(tmp_path / 'out.png')
+        assert StegEmbedder().embed_data(grey, 'grey message', out)[0]
+        with Image.open(out) as img:
+            assert img.mode == 'L'
+        suspicious, _, details = rat_finder.check_tool_signatures(out)
+        assert suspicious and any('2PAC LSB payload' in s for s in details['signatures'])
+
+    def test_adaptive_round_trip_in_greyscale(self, grey, tmp_path):
+        from adaptive_steg import AdaptiveStegEmbedder
+        out = str(tmp_path / 'out.png')
+        emb = AdaptiveStegEmbedder()
+        assert emb.embed_data(grey, 'grey adaptive', out, password='pw')[0]
+        with Image.open(out) as img:
+            assert img.mode == 'L'
+        ok, _, text = emb.extract_data(out, password='pw')
+        assert ok and text == 'grey adaptive'
+        assert not rat_finder.check_tool_signatures(out)[0]

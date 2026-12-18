@@ -6,11 +6,20 @@ build-backend = "setuptools.build_meta"
 name = "twopac"
 dynamic = ["version"]
 description = "2PAC hides data in images; RAT Finder detects hidden data and corrupt image files"
-readme = "README.md"
+readme = "docs/pypi.md"   # README.md starts with the Hugging Face Space card
 requires-python = ">=3.11"
 license = "LicenseRef-2PAC-OpenRAIL-S"
 license-files = ["LICENSE"]
-authors = [{ name = "Richard Young" }]
+authors = [{ name = "Richard J. Young" }]
+keywords = ["steganography", "steganalysis", "image forensics", "syndrome-trellis codes", "corrupt images"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Security :: Cryptography",
+]
 # Ranges here; requirements.txt pins the exact versions CI tests and the
 # Hugging Face Space runs.
 dependencies = [
@@ -18,6 +27,7 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "cryptography>=44.0",
+    "jpeglib>=1.0",            # JPEG coefficients for --jpeg-adaptive (MPL-2.0)
     "tqdm",
     "humanize",
     "colorama",
@@ -36,20 +46,26 @@ find-bad-images = "find_bad_images.cli:main"
 
 [project.urls]
 Repository = "https://github.com/ricyoung/2pac"
+Demo = "https://huggingface.co/spaces/richardyoung/2pac"
+License = "https://github.com/ricyoung/2pac/blob/main/LICENSE"
 
 [tool.setuptools]
-packages = ["find_bad_images"]
+packages = ["find_bad_images", "learned_detector"]
 py-modules = [
     "twopac_cli",
     "steg_embedder",
     "dct_steg",
     "rdh_embedder",
     "adaptive_steg",
+    "jpeg_adaptive_steg",
     "stego_payload",
     "rat_finder",
     "ratfinder",
     "twopac_utils",
 ]
+
+[tool.setuptools.package-data]
+learned_detector = ["*.npz"]
 
 [tool.setuptools.dynamic]
 version = { attr = "find_bad_images.config.VERSION" }

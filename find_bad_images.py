@@ -2,7 +2,7 @@
 """
 2PAC: The Picture Analyzer & Corruption killer
 Author: Richard Young
-License: MIT
+License: 2PAC OpenRAIL-S (see LICENSE)
 
 In memory of Jeff Young, who loved Tupac's music and lived by his values of helping others.
 Like Tupac, Jeff believed in bringing people together and always lending a hand to those in need.

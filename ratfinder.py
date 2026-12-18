@@ -23,7 +23,7 @@ def cmd_detect(args):
     target = args.path
     if os.path.isfile(target):
         is_suspicious, confidence, details = rat_finder.analyze_image(
-            target, sensitivity=args.sensitivity
+            target, sensitivity=args.sensitivity, learned=args.learned
         )
 
         verdict = "SUSPICIOUS" if is_suspicious else "NO HIDDEN DATA DETECTED"
@@ -51,7 +51,8 @@ def cmd_detect(args):
             sensitivity=args.sensitivity,
             recursive=not args.non_recursive,
             output_dir=args.reports_dir if args.visual_reports else None,
-            max_workers=args.workers
+            max_workers=args.workers,
+            learned=args.learned,
         )
 
         if suspicious:
@@ -155,6 +156,10 @@ def main():
     p_detect = sub.add_parser('detect', help='Detect steganography in images')
     p_detect.add_argument('path', help='File or directory to scan')
     p_detect.add_argument('--sensitivity', default='medium', choices=['low', 'medium', 'high'])
+    p_detect.add_argument('--learned', action='store_true',
+                          help='Also run the learned detector: it sees LSB matching and adaptive '
+                               'hiding, but is reliable only on photos like its training set, so '
+                               'it raises the score and never decides on its own')
     p_detect.add_argument('--non-recursive', action='store_true')
     p_detect.add_argument('--workers', type=int, default=os.cpu_count())
     p_detect.add_argument('--visual-reports', action='store_true')

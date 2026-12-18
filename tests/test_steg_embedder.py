@@ -94,9 +94,13 @@ class TestCapacity:
         assert cap_large == 1519
 
     def test_unsupported_mode_raises(self, embedder):
-        img = Image.new('L', (10, 10))  # Grayscale
+        img = Image.new('P', (10, 10))  # Palette
         with pytest.raises(ValueError, match='Unsupported image mode'):
             embedder.calculate_capacity(img)
+
+    def test_greyscale_has_one_channel_of_room(self, embedder):
+        img = Image.new('L', (100, 100))
+        assert embedder.calculate_capacity(img) == (100 * 100 - 17 * 8) // 8
 
     def test_max_bits_per_channel(self, embedder, rgb_image):
         cap = embedder.calculate_capacity(rgb_image, bits_per_channel=4)

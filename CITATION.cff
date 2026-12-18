@@ -8,7 +8,7 @@ authors:
     affiliation: "University of Nevada, Las Vegas"
     email: richard@deepneuro.ai
     orcid: "https://orcid.org/0000-0002-1109-7552"
-version: "2.0.1"
+version: "2.1.0"
 license-url: "https://github.com/ricyoung/2pac/blob/main/LICENSE"
 repository-code: "https://github.com/ricyoung/2pac"
 url: "https://huggingface.co/spaces/richardyoung/2pac"

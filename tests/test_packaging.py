@@ -8,7 +8,7 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Run from a checkout only; not part of the installed package.
-NOT_PACKAGED = {'app', 'create_samples', '2pac', 'find_bad_images'}
+NOT_PACKAGED = {'app', '2pac', 'find_bad_images'}
 
 
 def _read(name):
@@ -85,3 +85,21 @@ def test_license_is_declared_the_same_everywhere():
     assert 'blob/main/LICENSE' in _read('CITATION.cff')
     for name in ('README.md', 'docs/rat_finder.md'):
         assert 'MIT License' not in _read(name)
+    # Nor the header of any module.
+    for path in glob.glob(os.path.join(ROOT, '*.py')):
+        assert not re.search(r'^License: MIT', _read(os.path.basename(path)), re.M), path
+
+
+def test_citation_version_matches_the_package():
+    from find_bad_images.config import VERSION
+    cff = re.search(r'^version:\s*"?([^"\s]+)"?\s*$', _read('CITATION.cff'), re.M).group(1)
+    assert cff == VERSION, "CITATION.cff and find_bad_images/config.py must give the same version"
+
+
+def test_release_publishes_only_after_tests_with_trusted_publishing():
+    text = _read(os.path.join('.github', 'workflows', 'release.yml'))
+    assert 'uses: ./.github/workflows/tests.yml' in text
+    assert 'needs: tests' in text
+    assert 'id-token: write' in text
+    assert '--trusted-publishing always' in text
+    assert 'PYPI_TOKEN' not in text and 'password' not in text.lower()

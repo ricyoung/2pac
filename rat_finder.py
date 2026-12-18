@@ -6,7 +6,7 @@ This tool is designed to detect potential steganography in images.
 It's part of the 2PAC toolkit but focused on security aspects.
 
 Author: Richard Young
-License: MIT
+License: 2PAC OpenRAIL-S (see LICENSE)
 """
 
 import os
@@ -828,6 +828,8 @@ def check_sample_pair_analysis(image_path, sensitivity='medium'):
 
 # Scatter-order probe: building the public (no-password) order needs one
 # index per channel value, so it is skipped above this many values.
+# Modes 2PAC hides in without converting (steg_embedder.NATIVE_MODES).
+NATIVE_MODES = ('L', 'RGB', 'RGBA')
 MAX_SCATTER_PROBE_VALUES = 8_000_000
 LSB_TEXT_MIN_RUN = 20       # printable bytes in a row (chance: ~0.37^20)
 LSB_TEXT_MIN_DISTINCT = 8   # rules out periodic bit patterns in flat areas
@@ -931,7 +933,7 @@ def check_tool_signatures(image_path):
 
             full = None
             n_values = width * height * len(mode)
-            if mode in ('RGB', 'RGBA') and n_values <= MAX_SCATTER_PROBE_VALUES:
+            if mode in NATIVE_MODES and n_values <= MAX_SCATTER_PROBE_VALUES:
                 full = np.asarray(img).reshape(-1)
 
             dct_rows = None
@@ -948,7 +950,7 @@ def check_tool_signatures(image_path):
         except ImportError:                      # rat_finder used on its own
             sp = lsb = None
 
-        if lsb is not None and mode in ('RGB', 'RGBA'):
+        if lsb is not None and mode in NATIVE_MODES:
             flat = native.reshape(-1)
             scatter_order = None
             for k in (1, 2, 3, 4):
@@ -983,7 +985,7 @@ def check_tool_signatures(image_path):
         details = {'signatures': found}
         if preview:
             details['lsb_text_preview'] = preview
-        if full is None and mode in ('RGB', 'RGBA') and n_values > MAX_SCATTER_PROBE_VALUES:
+        if full is None and mode in NATIVE_MODES and n_values > MAX_SCATTER_PROBE_VALUES:
             details['note'] = 'scatter-order probe skipped (image too large)'
         return bool(found), 99.0 if found else 0.0, details
     except Exception as e:
@@ -1073,28 +1075,71 @@ def check_dct_lattice(image_path):
         return False, 0, {"error": str(e)}
 
 
+def check_learned(image_path, sensitivity='medium'):
+    """The learned detector (``learned_detector``): a classifier trained on
+    photographs to tell ±1 noise (LSB matching, adaptive embedding) from a
+    camera's own. Flags an image when its score passes the limit set for this
+    sensitivity on clean photos it never saw in training.
+
+    JPEG files are skipped: data hidden in a JPEG's coefficients needs a
+    detector trained in that domain.
+    """
+    try:
+        import learned_detector as ld
+    except ImportError:
+        return False, 0.0, {'note': 'learned detector not installed'}
+    try:
+        with Image.open(image_path) as img:
+            if img.format == 'JPEG':
+                return False, 0.0, {'note': 'not run on JPEG files (trained on pixel-domain hiding)'}
+            grey = img.mode in ('L', 'LA', 'I', 'I;16', '1')
+            kind = 'grey' if grey else 'colour'
+            if ld.model(kind) is None:
+                return False, 0.0, {'note': f'learned detector weights for {kind} images not installed'}
+            pixels = np.asarray(img.convert('L' if grey else 'RGB'))
+        score = ld.score(pixels)
+        limit = ld.limit(sensitivity, kind)
+        suspicious = score > limit
+        # 50 at the limit, rising to 99 about two units past it.
+        confidence = float(np.clip(50 + 25 * (score - limit), 0, 99))
+        return suspicious, confidence, {'score': round(score, 3), 'limit': round(limit, 3)}
+    except Exception as e:
+        logging.debug(f"Learned detector failed on {image_path}: {str(e)}")
+        return False, 0.0, {'error': str(e)}
+
+
 # Detectors whose score can on its own make an image suspicious.
 STRONG_SIGNALS = ('weighted_stego_analysis', 'lsb_analysis', 'trailing_data_analysis',
                   'tool_signature_analysis', 'dct_lattice_analysis')
 # Corroborating structural estimators (biased on natural images).
 STRUCTURAL_SIGNALS = ('rs_analysis', 'sample_pair_analysis')
+# The learned detector: the only test that sees ±1 embedding, but trained on
+# one kind of photo and wrong about 2 in 100 clean ones even there, so it
+# raises the score (to 'inconclusive' when it reacts strongly) and never
+# decides on its own.
+LEARNED_SIGNALS = ('learned_analysis',)
 # Heuristics: shown to the user but only nudge the overall score.
 HEURISTIC_SIGNALS = ('histogram_analysis', 'visual_noise_analysis', 'file_size_analysis',
                      'metadata_analysis', 'ela_analysis')
 
 
-def analyze_image(image_path, sensitivity='medium'):
+def analyze_image(image_path, sensitivity='medium', learned=False):
     """
     Run every detector on one image.
 
     ``sensitivity``: 'high' flags smaller payloads (more detections, more
     false positives), 'low' only flags strong evidence.
 
+    ``learned``: also run the learned detector (``check_learned``). It is
+    the only test that sees ±1 embedding, but it is reliable only on photos
+    like those it was trained on, so it is opt-in and never decides.
+
     Verdict: suspicious when a strong detector fires at this sensitivity
     (the WS payload estimate, the chi-square attack, appended data, a known
     tool's signature, or the 2PAC DCT lattice).
-    Score: the strongest signal. RS/SPA count at half weight and the older
-    heuristics at 0.3, because they misfire on ordinary photos.
+    Score: the strongest signal. RS/SPA count at half weight, the learned
+    detector at 0.6 and the older heuristics at 0.3, because they misfire on
+    ordinary photos.
 
     Returns:
         (is_suspicious, overall_confidence, detection_details)
@@ -1116,6 +1161,8 @@ def analyze_image(image_path, sensitivity='medium'):
             'visual_noise_analysis': lambda: check_visual_noise_anomalies(image_path),
             'histogram_analysis': lambda: check_histogram_anomalies(image_path),
         }
+        if learned:
+            checks['learned_analysis'] = lambda: check_learned(image_path, sensitivity)
         if image_path.lower().endswith(('.jpg', '.jpeg', '.jfif')):
             checks['ela_analysis'] = lambda: perform_ela_analysis(image_path)
 
@@ -1137,6 +1184,7 @@ def analyze_image(image_path, sensitivity='medium'):
         overall_confidence = max(
             best(STRONG_SIGNALS),
             0.5 * best(STRUCTURAL_SIGNALS),
+            0.6 * best(LEARNED_SIGNALS),
             0.3 * best(HEURISTIC_SIGNALS),
         )
         # The verdict comes from the sensitivity-aware strong detectors only;
@@ -1150,10 +1198,11 @@ def analyze_image(image_path, sensitivity='medium'):
 
 def process_file(args):
     """Process a single image file."""
-    image_path, sensitivity, output_dir = args
-    
+    image_path, sensitivity, output_dir, *rest = args
+    learned = bool(rest and rest[0])
+
     try:
-        is_suspicious, confidence, details = analyze_image(image_path, sensitivity)
+        is_suspicious, confidence, details = analyze_image(image_path, sensitivity, learned)
         
         result = {
             'path': image_path,
@@ -1441,7 +1490,8 @@ def find_image_files(directory, recursive=True):
     
     return image_files
 
-def analyze_images(directory, sensitivity='medium', recursive=True, output_dir=None, max_workers=None):
+def analyze_images(directory, sensitivity='medium', recursive=True, output_dir=None, max_workers=None,
+                   learned=False):
     """
     Analyze all images in a directory for steganography.
     
@@ -1451,6 +1501,7 @@ def analyze_images(directory, sensitivity='medium', recursive=True, output_dir=N
         recursive: Whether to scan subdirectories
         output_dir: Directory to save visual reports
         max_workers: Number of worker processes
+        learned: Also run the learned detector (see analyze_image)
         
     Returns:
         List of suspicious image details
@@ -1469,7 +1520,7 @@ def analyze_images(directory, sensitivity='medium', recursive=True, output_dir=N
         logging.info(f"Visual reports will be saved to: {output_dir}")
     
     # Prepare input arguments for workers
-    input_args = [(file_path, sensitivity, output_dir) for file_path in image_files]
+    input_args = [(file_path, sensitivity, output_dir, learned) for file_path in image_files]
     
     suspicious_images = []
     
@@ -1529,6 +1580,9 @@ def main():
     # Options
     parser.add_argument('--sensitivity', type=str, choices=['low', 'medium', 'high'], default='medium',
                        help='Set detection sensitivity level (default: medium)')
+    parser.add_argument('--learned', action='store_true',
+                        help='Also run the learned detector (sees LSB matching and adaptive hiding; '
+                             'reliable only on photos like its training set, so it never decides)')
     parser.add_argument('--non-recursive', action='store_true', help='Only search in the specified directory, not subdirectories')
     parser.add_argument('--output', type=str, help='Save list of suspicious files to this file')
     parser.add_argument('--visual-reports', type=str, help='Directory to save visual analysis reports')
@@ -1551,7 +1605,7 @@ def main():
             
         print(f"\n{colorama.Style.BRIGHT}Analyzing file for steganography: {file_path}{colorama.Style.RESET_ALL}\n")
         
-        is_suspicious, confidence, details = analyze_image(file_path, args.sensitivity)
+        is_suspicious, confidence, details = analyze_image(file_path, args.sensitivity, args.learned)
         
         # Print results
         if is_suspicious:
@@ -1605,7 +1659,8 @@ def main():
             sensitivity=args.sensitivity,
             recursive=not args.non_recursive,
             output_dir=args.visual_reports,
-            max_workers=args.workers
+            max_workers=args.workers,
+            learned=args.learned
         )
         
         # Print summary

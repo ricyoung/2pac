@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 
 import numpy as np
 import pytest
@@ -169,6 +170,14 @@ class TestDetectorReport:
         assert 'Hidden data likely' in report
         assert 'Known tool signatures' in report and '2PAC LSB payload' in report
 
+    def test_learned_detector_runs_only_when_ticked(self):
+        path = app.sample_clean_file()
+        plain = app.detect_stego(path, 5)[2]
+        assert 'Learned detector' not in plain and 'off unless you tick it' in plain
+        report = app.detect_stego(path, 5, True)[2]
+        assert 'Learned detector (±1 noise)' in report and 'About the learned detector' in report
+        assert 'score ' in report and 'limit ' in report
+
     def test_recovered_text_cannot_inject_markdown(self, tmp_path):
         rng = np.random.default_rng(5)
         rgb = rng.integers(0, 256, (96, 96, 3), dtype=np.uint8)
@@ -224,6 +233,58 @@ class TestAdaptiveInApp:
         assert all('room for about' in note for note in notes.values())
         assert notes['LSB'] != notes['Adaptive'] != notes['DCT']
         assert app.capacity_note(None, 'LSB', 1) == ''
+
+
+class TestAdaptiveJpegInApp:
+    def _photo(self, size=(256, 256)):
+        """Smooth on the left, busy on the right, like the JPEG module's tests."""
+        rng = np.random.default_rng(5)
+        h, w = size
+        left = np.tile(np.linspace(60, 120, w // 2), (h, 1))
+        right = rng.normal(128, 40, (h, w - w // 2))
+        grey = np.clip(np.hstack([left, right]), 0, 255)
+        return np.repeat(grey[..., None], 3, axis=2).astype(np.uint8)
+
+    def test_round_trip_through_the_page(self, tmp_path):
+        shown, plate, info, download = app.hide_for_page(
+            'Adaptive JPEG', self._photo(), 'meet at the north gate', 'pw', 1, False, None)
+        assert "Hidden with adaptive JPEG" in info and "Download the .jpg" in info
+        assert download['visible'] and download['value'].endswith('.jpg')
+        # The preview must not offer a download: it is a re-encoded copy.
+        assert 'download' not in shown['buttons']
+        assert plate.shape == (256, 256, 3)
+        result, _ = app.extract_data(download['value'], 'pw', 1, 'Adaptive JPEG')
+        assert '>Extracted<' in result and 'meet at the north gate' in result
+        found, _ = app.extract_data(download['value'], 'pw', 1, 'Auto')
+        assert 'meet at the north gate' in found and 'adaptive JPEG' in found
+
+    def test_the_router_keeps_three_outputs(self):
+        out = app.hide_router('Adaptive JPEG', self._photo(), 'x', 'pw', 1, False, None)
+        assert len(out) == 3 and out[0] is not None
+
+    def test_png_methods_hide_the_download(self):
+        shown, _, _, download = app.hide_for_page('LSB', self._photo(), 'x', '', 1, False, None)
+        assert download['visible'] is False and 'download' in shown['buttons']
+
+    def test_password_is_required(self):
+        _, _, info, path = app.hide_jpeg_adaptive(self._photo(), 'x', '')
+        assert path is None and 'Password needed' in info
+
+    def test_large_images_are_refused(self, monkeypatch):
+        monkeypatch.setattr(app, 'MAX_ADAPTIVE_PIXELS', 10_000)
+        _, _, info, path = app.hide_jpeg_adaptive(self._photo(), 'x', 'pw')
+        assert path is None and 'Too large' in info
+
+    def test_a_png_is_not_mistaken_for_jpeg_data(self, tmp_path):
+        path = str(tmp_path / 'plain.png')
+        Image.fromarray(self._photo()).save(path)
+        result, _ = app.extract_data(path, 'pw', 1, 'Adaptive JPEG')
+        assert 'Nothing extracted' in result
+
+    def test_capacity_note_and_command(self):
+        assert 'room for about' in app.capacity_note(self._photo(), 'Adaptive JPEG', 1)
+        command = app._build_stego_cmd('hide', 'a.png', 'x', 'b.jpg', False, 'Adaptive JPEG')
+        assert '--jpeg-adaptive' in command and '--password' in command
 
 
 class TestFindItForMe:
@@ -410,3 +471,67 @@ class TestCommandBuilder:
 
 def test_sample_dir_is_private():
     assert os.stat(app.SAMPLE_DIR).st_mode & 0o077 == 0
+
+
+class TestCompare:
+    """The Compare tab: one payload, every method, measured."""
+
+    def test_large_payload_separates_the_methods(self):
+        gallery, md = app.compare_methods(None, '', app.COMPARE_AMOUNTS[2])
+        rows = {line.split('|')[1].strip(): line for line in md.splitlines()
+                if line.startswith('| ') and not line.startswith('| Method')}
+        assert set(rows) == set(app.HIDE_METHODS)
+        # Plain LSB at this size is caught; the +-1 methods are not.
+        assert 'Found' in rows['LSB'] and 'Not found' not in rows['LSB']
+        assert 'Not found' in rows['LSB matching']
+        assert 'Not found' in rows['Adaptive']
+        # DCT holds far less: it says so instead of failing.
+        assert 'does not fit' in rows['DCT']
+        assert len(gallery) == 3
+        changed = {name: int(rows[name].split('|')[2].split('(')[0].replace(',', ''))
+                   for name in ('LSB', 'LSB matching', 'Adaptive')}
+        assert changed['Adaptive'] < 0.6 * changed['LSB matching']
+
+    def test_learned_detector_is_left_out_when_the_original_trips_it(self, monkeypatch):
+        monkeypatch.setattr(app.rat_finder, 'check_learned',
+                            lambda path, sensitivity='medium': (True, 80.0, {'score': 3, 'limit': 1}))
+        _, md = app.compare_methods(None, 'a short note', app.COMPARE_AMOUNTS[0])
+        assert 'reacts to your original photo too' in md and 'Suspected' not in md.split('|---')[1]
+
+    def test_small_message_and_jpeg_survival_are_measured(self):
+        gallery, md = app.compare_methods(None, 'a short note', app.COMPARE_AMOUNTS[0])
+        rows = {line.split('|')[1].strip(): line.split('|') for line in md.splitlines()
+                if line.startswith('| ') and not line.startswith('| Method')}
+        assert len(gallery) == 4
+        # Only DCT survives the quality-95 JPEG round trip, and the test reads it back to know.
+        assert rows['DCT'][5].strip() == 'yes'
+        for name in ('LSB', 'LSB matching', 'Adaptive'):
+            assert rows[name][5].strip() == 'no'
+        assert '12 bytes' in md
+
+    def test_adaptive_keeps_out_of_smooth_areas(self):
+        cover = app.sample_clean_image()
+        payload, _ = app._compare_payload(cover, '', app.COMPARE_AMOUNTS[1])
+        with tempfile.TemporaryDirectory() as d:
+            cover_path = os.path.join(d, 'c.png')
+            Image.fromarray(cover).save(cover_path)
+            shares = {}
+            for method in ('LSB matching', 'Adaptive'):
+                out = os.path.join(d, method + '.png')
+                assert app._embed_for_compare(method, cover_path, payload, out)[0]
+                with Image.open(out) as img:
+                    shares[method] = app._smooth_share(cover, np.asarray(img.convert('RGB')))
+        assert shares['Adaptive'] < 0.4 < shares['LSB matching']
+
+    def test_page_shows_one_frame_per_method(self):
+        out = app.compare_for_page(None, '', app.COMPARE_AMOUNTS[2])
+        assert len(out) == len(app.HIDE_METHODS) + 1
+        labels = [frame['label'] for frame in out[:-1]]
+        assert labels[0].startswith('LSB: ') and labels[3] == 'DCT: did not fit'
+        assert out[3]['value'] is None and out[2]['value'] is not None
+
+    def test_large_photos_are_scaled_down(self, monkeypatch):
+        monkeypatch.setattr(app, 'COMPARE_PIXELS', 40_000)
+        gallery, md = app.compare_methods(app.sample_clean_image(), 'hi', app.COMPARE_AMOUNTS[0])
+        assert 'scaled down to' in md
+        assert gallery and gallery[0][0].shape[0] * gallery[0][0].shape[1] <= 40_000
