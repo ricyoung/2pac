@@ -31,7 +31,7 @@ After the first release, check the licence on the Zenodo record. The 2PAC OpenRA
 ## Making a release
 
 1. Set the version in `find_bad_images/config.py` and `CITATION.cff` (they must match; the tests check this) and merge to `main`.
-2. On GitHub: **Releases → Draft a new release**, tag `vX.Y.Z` (for example `v2.0.1`), target `main`, write the notes, **Publish release**.
+2. On GitHub: **Releases → Draft a new release**, tag `vX.Y.Z` (for example `v2.1.0`), target `main`, write the notes, **Publish release**.
 3. The Release workflow runs the tests, builds the wheel and source archive, checks the tag matches the package version, checks the wheel installs, and uploads to PyPI.
 4. Zenodo creates the DOI within a few minutes.
 
