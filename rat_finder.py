@@ -1082,7 +1082,9 @@ def check_learned(image_path, sensitivity='medium'):
     sensitivity on clean photos it never saw in training.
 
     JPEG files are skipped: data hidden in a JPEG's coefficients needs a
-    detector trained in that domain.
+    detector trained in that domain. Colour images that show no sign of
+    ever having been a JPEG (``learned_detector.was_jpeg``) are skipped too:
+    the colour model flags most clean photos of that kind.
     """
     try:
         import learned_detector as ld
@@ -1097,6 +1099,13 @@ def check_learned(image_path, sensitivity='medium'):
             if ld.model(kind) is None:
                 return False, 0.0, {'note': f'learned detector weights for {kind} images not installed'}
             pixels = np.asarray(img.convert('L' if grey else 'RGB'))
+        if kind == 'colour' and not ld.was_jpeg(pixels):
+            # The colour model flags most clean photos that never were a JPEG
+            # (film scans, photos saved straight from a raw file), so it only
+            # judges photos that were.
+            return False, 0.0, {'note': 'not run: the photo was never a JPEG, and the colour '
+                                        'model is only reliable on photos that were',
+                                'jpeg_grid': round(ld.jpeg_grid_score(pixels), 3)}
         score = ld.score(pixels)
         limit = ld.limit(sensitivity, kind)
         suspicious = score > limit

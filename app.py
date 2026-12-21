@@ -10,6 +10,7 @@ Two tools:
 import atexit
 import functools
 import html
+import io
 import math
 import os
 import re
@@ -295,6 +296,12 @@ def _sample_scene():
     # Sensor grain: a little everywhere, as in any real photo.
     img += rng.standard_normal(img.shape) * 1.1
     scene = np.clip(np.round(img), 0, 255).astype(np.uint8)
+    # Most photos were a JPEG once (a camera or phone saves them that way),
+    # and the learned detector's colour model is only judged on photos that
+    # were, so the sample is saved as a quality-95 JPEG and decoded again.
+    buf = io.BytesIO()
+    Image.fromarray(scene).save(buf, format='JPEG', quality=95)
+    scene = np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert('RGB')).copy()
     scene.setflags(write=False)
     return scene
 
@@ -474,8 +481,8 @@ def start_here_demo(secret_text, placement=DEMO_PLACEMENTS[0]):
             return image, stego, plate, f"{_badge('Not read back', 'red')} {msg}"
 
         where = (
-            "The white marks in frame 3 sit in the ridges, the water and the reeds, and stay out "
-            "of the smooth sky, where a change is easiest to detect. The short dash in the "
+            "Most of the white marks in frame 3 sit in the ridges, the water and the reeds; few "
+            "land in the smooth sky, where a change is easiest to detect. The short dash in the "
             "top-left corner is the random salt that goes with the password."
             if best_places else
             "The white dash at the top-left of frame 3 is the whole message: this method fills "
@@ -778,6 +785,11 @@ METHOD_HELP = {
 }
 HIDE_RESULT_LABEL = "Result: download this PNG"
 HIDE_EMPTY = ("The finished image appears here, next to a map of every pixel that changed.")
+
+
+def _empty(text):
+    """The marked-out space where a tab's result will appear."""
+    return f'<div class="tp-empty">{text}</div>'
 
 
 def capacity_note(image, method_name, bits):
@@ -1208,10 +1220,12 @@ LEARNED_NOTE = (
     "never saw, it reacted to about 2 clean photos in 100, caught about half of LSB matching "
     "at 0.2 bits per pixel and 80% at 0.4, but under 1 in 20 adaptive payloads up to 0.2 "
     "bits per pixel. It works best on photos that were a JPEG once, as most photos were. On "
-    "colour photos that never were it can be badly wrong: it reacted to every scanned-film "
-    "photo we tried and to three in four of a set of high-resolution PNG photos, and to this "
-    "app's own sample photos, which are drawn by the app, not taken with a camera. It is "
-    "not run on JPEG files. Treat a reaction as a reason to look closer, not as a finding."
+    "colour photos that never were it can be badly wrong (it reacted to every scanned-film "
+    "photo we tried and to three in four of a set of high-resolution PNG photos), so it "
+    "first looks for the 8×8 grid a JPEG save leaves and skips colour photos without one. "
+    "A photo shrunk after it was saved as a JPEG often loses that grid and is skipped too. "
+    "It is not run on JPEG files. Treat a reaction as a reason to look closer, not as a "
+    "finding."
 )
 
 
@@ -1595,7 +1609,8 @@ Only the learned detector sees it, and only on photos like the ones it learned f
 1,000 such photos it caught about half of LSB matching at 0.2 bits per pixel, few adaptive
 payloads below 0.4, and reacted to about 2 clean photos in 100. It works best on photos that
 were a JPEG once. On colour photos that never were, it reacted to every scanned-film photo we
-tried and to three in four of a set of high-resolution PNG photos. That is why it is off
+tried and to three in four of a set of high-resolution PNG photos, so it now skips colour
+photos that show no trace of the 8×8 grid a JPEG save leaves. That is why it is off
 unless you tick it and never decides on its own. JPEG-domain tools
 such as F5, J-UNIWARD and 2PAC's own Adaptive JPEG work on data no test here reads. A clean
 result is not proof that nothing is there, and a high score is a reason to look closer, not
@@ -1731,6 +1746,8 @@ theme = gr.themes.Base(
     checkbox_label_background_fill_dark="#10273B",
     checkbox_label_background_fill_selected="#D9E8F5",
     checkbox_label_background_fill_selected_dark="#0D406F",
+    checkbox_label_border_width="1px",
+    checkbox_label_border_width_dark="1px",
     checkbox_label_border_color="#93A6B2",
     checkbox_label_border_color_dark="#3A5E7C",
     checkbox_label_border_color_selected="#1561A8",
@@ -1863,6 +1880,24 @@ APP_CSS = """
 .stamp-warn { color: var(--tp-warn); }
 .stamp-bad { color: var(--tp-bad); }
 
+/* Text boxes show a scrollbar only when the text overflows, in the page's colours */
+.gradio-container textarea { overflow-y: auto !important; scrollbar-width: thin;
+  scrollbar-color: var(--tp-rule) transparent; }
+
+/* Start: the options column fills the row, the button sits on its bottom edge */
+.tp-fill, .tp-fill label { display: flex; flex-direction: column; }
+.tp-fill label, .tp-fill .input-container { flex: 1 1 auto; }
+.tp-fill .input-container { align-items: stretch; }
+.tp-fill textarea { height: auto !important; }
+.tp-controls > .form { flex: 1 1 auto !important; }
+.tp-controls > .form > .block { height: 100% !important; }
+/* The read-back is a line of text, not a full-width panel */
+.tp-measure .code_wrap { max-width: 72ch; }
+
+/* Where a result will appear, before there is one */
+.tp-empty { border: 1px dashed var(--tp-rule); border-radius: 2px; padding: 1.5rem 1.25rem;
+  min-height: 10rem; display: flex; align-items: center; color: var(--tp-quiet); }
+
 /* Tabs: the task names are the navigation, so give them room */
 .gradio-container .tab-container button, .gradio-container .tab-nav button {
   font-size: 1rem; font-weight: 600; }
@@ -1887,9 +1922,10 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
         with gr.Tab("Start", id="start"):
             gr.Markdown(START_INTRO)
             with gr.Row(equal_height=True):
-                demo_secret = gr.Textbox(label="Your message", lines=4, max_lines=4,
-                                         max_length=2000, value=DEMO_SECRET, scale=5)
-                with gr.Column(scale=4, min_width=280):
+                demo_secret = gr.Textbox(label="Your message", lines=3, max_lines=6,
+                                         max_length=2000, value=DEMO_SECRET, scale=5,
+                                         elem_classes="tp-fill")
+                with gr.Column(scale=4, min_width=280, elem_classes="tp-controls"):
                     demo_place = gr.Radio(list(DEMO_PLACEMENTS), value=DEMO_PLACEMENTS[0],
                                           label="Where the changes go")
                     demo_btn = gr.Button("Hide it in the photo", variant="primary")
@@ -1909,7 +1945,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     demo_plate = gr.Image(value=_HERO[2], label="Map of the changed pixels",
                                           show_label=False, format="png", interactive=False,
                                           buttons=["fullscreen"], elem_classes="frame")
-            demo_out = gr.Markdown(_HERO[3])
+            demo_out = gr.Markdown(_HERO[3], elem_classes="tp-measure")
             for trigger, visibility in ((demo_btn.click, "public"), (demo_secret.submit, "private"),
                                         (demo_place.change, "private")):
                 trigger(fn=start_here_demo, inputs=[demo_secret, demo_place],
@@ -1925,15 +1961,18 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     go_detect = gr.Button("Check an image for hidden data")
 
         with gr.Tab("Hide", id="hide"):
-            with gr.Row():
+            with gr.Row(equal_height=True):
                 with gr.Column(scale=5, min_width=320):
-                    hide_in = gr.Image(label="Photo to hide it in", type="numpy", height=280,
+                    hide_in = gr.Image(label="Photo to hide it in", type="numpy", height=240,
                                        format="png", sources=["upload", "clipboard"])
                     hide_sample = gr.Button("Use the sample photo", size="sm")
+                with gr.Column(scale=6, min_width=320):
                     hide_text = gr.Textbox(label="Text to hide", lines=4, max_lines=8,
                                            placeholder="Type or paste the message")
                     hide_file = gr.File(label="Or a file to hide instead of the text",
                                         type="filepath", height=120)
+            with gr.Row():
+                with gr.Column(scale=5, min_width=320):
                     hide_pass = gr.Textbox(
                         label="Password", type="password",
                         info="Without one, anyone who knows 2PAC can find and read what you hide.")
@@ -2016,7 +2055,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                               visible=False)
                     ext_btn = gr.Button("Extract", variant="primary")
                 with gr.Column(scale=6, min_width=320):
-                    ext_out = gr.Markdown("Whatever is hidden in the image appears here.")
+                    ext_out = gr.Markdown(_empty("Whatever is hidden in the image appears here."))
                     ext_file = gr.File(label="Extracted file", interactive=False, visible=False)
 
             def _lsb_options(method_name):
@@ -2052,7 +2091,8 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     det_learned = gr.Checkbox(
                         value=False, label="Also run the learned detector",
                         info="Sees LSB matching and adaptive hiding, but is only reliable on "
-                             "photos like the ones it was trained on. It never decides alone.")
+                             "photos like the ones it was trained on. Colour photos that never "
+                             "were a JPEG are skipped. It never decides alone.")
                     det_btn = gr.Button("Analyse", variant="primary")
                     with gr.Row():
                         det_orig = gr.Image(label="The image", height=200, format="png",
@@ -2063,7 +2103,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                            buttons=["fullscreen"], elem_classes="frame",
                                            min_width=140)
                 with gr.Column(scale=7, min_width=320):
-                    det_out = gr.Markdown("The verdict and the result of each test appear here.",
+                    det_out = gr.Markdown(_empty("The verdict and the result of each test appear here."),
                                           elem_classes="tp-wide")
 
             def _detect_ui(file_obj, sensitivity, learned):
@@ -2092,7 +2132,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                           info="Slower. Finds damage in files that still open.")
                     val_btn = gr.Button("Check", variant="primary")
                 with gr.Column(scale=7, min_width=320):
-                    val_out = gr.Markdown("The result for each file appears here.")
+                    val_out = gr.Markdown(_empty("The result for each file appears here."))
                     val_table = gr.Dataframe(headers=["File", "Status", "Problem", "What to do"],
                                              datatype=["str", "str", "str", "str"],
                                              visible=False, wrap=True)
