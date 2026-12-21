@@ -180,6 +180,34 @@ model shipped before this one flagged every Kodak scan too. In the other directi
 greyscale model flagged 45% of clean colour photos (Kodak and DIV2K) at the medium limit
 before there was a colour model.
 
+### Was the photo ever a JPEG?
+
+So RAT Finder now checks first and runs the colour model only on photos that show a JPEG
+history (`learned_detector.was_jpeg`). A JPEG stores each 8 × 8 block as 64 frequencies and
+rounds the fine ones, many of them to zero; decoded and saved again without loss, the photo
+still has far more near-zero fine frequencies on that 8 × 8 grid than on any other. The check
+takes the centre 520 × 520 pixels of the brightness, works out the frequencies of every block
+at each of the 64 ways the grid could sit, and takes the share of fine frequencies (those
+with *u* + *v* ≥ 5) below 0.5 at the best position, minus the median share at the others. A
+photo that never was a JPEG has no favoured position and scores near 0. The limit is 0.02.
+Greyscale photos are scored whatever the result: the greyscale model was set on BOSSbase
+photos that never were JPEGs.
+
+| Photos | Scored at or above 0.02 | Scores |
+|---|---|---|
+| Kodak, clean (24) | 0 | 0.002 to 0.006 |
+| DIV2K, clean (400) | 1 | median 0.002; the one is 0.067, the next 0.019 |
+| Kodak and DIV2K after a JPEG save at quality 75, 90, 95 or 98 (137 at each) | all | 0.024 to 0.64; the lowest at quality 98 |
+| Pexels photos, shrunk 2× or more after their JPEG save (199) | 50% | median 0.018 |
+
+The DIV2K photo that passes (0286) is then flagged by the colour model, so about one clean
+never-JPEG photo in 500 still gets through to a false alarm. The cost is on the other side:
+shrinking a photo after its JPEG save blurs the 8 × 8 grid, and half of such photos are not
+scored at all. Hiding data does not hide the grid: with 0.5 bits per value hidden by LSB
+matching or adaptive embedding after a JPEG save at quality 90 or 98, all 28 photos tried
+(20 DIV2K, 8 Kodak) still passed, the lowest at 0.031. The check takes about two thirds of a
+second.
+
 That is why the learned detector is opt-in and never decides a verdict on its own: it is
 useful on photos like the ones it learned from and can be confidently wrong on others. It is
 also not run on JPEG files, so nothing in RAT Finder sees JPEG-domain hiding (F5, J-UNIWARD,

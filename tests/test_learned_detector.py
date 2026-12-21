@@ -1,5 +1,7 @@
 """The learned detector: features, the classifier, the shipped models and
 how RAT Finder uses it."""
+import io
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -15,6 +17,38 @@ def _photo(shape=(128, 128), seed=0):
     if len(shape) == 3:
         pixels = np.stack([pixels, pixels * 0.9, pixels * 0.8], axis=2)
     return pixels.astype(np.uint8)
+
+
+def _was_jpeg(pixels, quality=90):
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, format='JPEG', quality=quality)
+    return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert(
+        'RGB' if pixels.ndim == 3 else 'L'))
+
+
+class TestJpegHistory:
+    """``was_jpeg``: the 8 x 8 grid a JPEG leaves in the pixels."""
+
+    @pytest.mark.parametrize('shape', [(256, 256), (256, 256, 3)])
+    def test_never_a_jpeg(self, shape):
+        assert ld.jpeg_grid_score(_photo(shape)) < ld.JPEG_HISTORY_LIMIT / 2
+        assert not ld.was_jpeg(_photo(shape))
+
+    @pytest.mark.parametrize('quality', [75, 90, 95])
+    def test_was_a_jpeg(self, quality):
+        assert ld.was_jpeg(_was_jpeg(_photo((256, 256, 3)), quality))
+
+    def test_found_when_the_grid_is_shifted_by_a_crop(self):
+        assert ld.was_jpeg(_was_jpeg(_photo((256, 256, 3)))[3:, 5:])
+
+    def test_still_found_after_data_is_hidden(self):
+        pixels = _was_jpeg(_photo((256, 256, 3))).astype(np.int16)
+        rng = np.random.default_rng(1)
+        pixels += rng.integers(-1, 2, pixels.shape) * (rng.random(pixels.shape) < 0.25)
+        assert ld.was_jpeg(np.clip(pixels, 0, 255).astype(np.uint8))
+
+    def test_tiny_image(self):
+        assert ld.jpeg_grid_score(_photo((16, 16, 3))) == 0.0
 
 
 class TestFeatures:
@@ -110,9 +144,23 @@ class TestInRatFinder:
 
     def test_png_is_scored(self, tmp_path):
         path = str(tmp_path / 'p.png')
-        Image.fromarray(_photo((128, 128, 3))).save(path)
+        Image.fromarray(_was_jpeg(_photo((128, 128, 3)))).save(path)
         _, confidence, details = rat_finder.check_learned(path)
         assert {'score', 'limit'} <= set(details) and 0 <= confidence <= 99
+
+    def test_colour_photo_that_never_was_a_jpeg_is_skipped(self, tmp_path):
+        path = str(tmp_path / 'p.png')
+        Image.fromarray(_photo((128, 128, 3))).save(path)
+        suspicious, confidence, details = rat_finder.check_learned(path)
+        assert not suspicious and confidence == 0
+        assert 'never a JPEG' in details['note'] and 'score' not in details
+
+    def test_greyscale_is_scored_without_a_jpeg_history(self, tmp_path):
+        # The greyscale model was trained and measured on BOSSbase photos,
+        # which never were JPEGs.
+        path = str(tmp_path / 'p.png')
+        Image.fromarray(_photo()).save(path)
+        assert 'score' in rat_finder.check_learned(path)[2]
 
     def test_jpeg_files_are_skipped(self, tmp_path):
         path = str(tmp_path / 'p.jpg')

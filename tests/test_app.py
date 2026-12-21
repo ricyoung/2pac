@@ -481,10 +481,12 @@ class TestCompare:
         rows = {line.split('|')[1].strip(): line for line in md.splitlines()
                 if line.startswith('| ') and not line.startswith('| Method')}
         assert set(rows) == set(app.HIDE_METHODS)
-        # Plain LSB at this size is caught; the +-1 methods are not.
+        # Plain LSB at this size is caught by the deciding tests; the +-1
+        # methods only by the learned detector (the sample photo was a JPEG
+        # once, so its colour model judges it, and judges it clean).
         assert 'Found' in rows['LSB'] and 'Not found' not in rows['LSB']
-        assert 'Not found' in rows['LSB matching']
-        assert 'Not found' in rows['Adaptive']
+        for name in ('LSB matching', 'Adaptive'):
+            assert 'Suspected' in rows[name] and 'Found' not in rows[name]
         # DCT holds far less: it says so instead of failing.
         assert 'does not fit' in rows['DCT']
         assert len(gallery) == 3

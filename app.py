@@ -10,6 +10,7 @@ Two tools:
 import atexit
 import functools
 import html
+import io
 import math
 import os
 import re
@@ -295,6 +296,12 @@ def _sample_scene():
     # Sensor grain: a little everywhere, as in any real photo.
     img += rng.standard_normal(img.shape) * 1.1
     scene = np.clip(np.round(img), 0, 255).astype(np.uint8)
+    # Most photos were a JPEG once (a camera or phone saves them that way),
+    # and the learned detector's colour model is only judged on photos that
+    # were, so the sample is saved as a quality-95 JPEG and decoded again.
+    buf = io.BytesIO()
+    Image.fromarray(scene).save(buf, format='JPEG', quality=95)
+    scene = np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert('RGB')).copy()
     scene.setflags(write=False)
     return scene
 
@@ -474,8 +481,8 @@ def start_here_demo(secret_text, placement=DEMO_PLACEMENTS[0]):
             return image, stego, plate, f"{_badge('Not read back', 'red')} {msg}"
 
         where = (
-            "The white marks in frame 3 sit in the ridges, the water and the reeds, and stay out "
-            "of the smooth sky, where a change is easiest to detect. The short dash in the "
+            "Most of the white marks in frame 3 sit in the ridges, the water and the reeds; few "
+            "land in the smooth sky, where a change is easiest to detect. The short dash in the "
             "top-left corner is the random salt that goes with the password."
             if best_places else
             "The white dash at the top-left of frame 3 is the whole message: this method fills "
@@ -1213,10 +1220,12 @@ LEARNED_NOTE = (
     "never saw, it reacted to about 2 clean photos in 100, caught about half of LSB matching "
     "at 0.2 bits per pixel and 80% at 0.4, but under 1 in 20 adaptive payloads up to 0.2 "
     "bits per pixel. It works best on photos that were a JPEG once, as most photos were. On "
-    "colour photos that never were it can be badly wrong: it reacted to every scanned-film "
-    "photo we tried and to three in four of a set of high-resolution PNG photos, and to this "
-    "app's own sample photos, which are drawn by the app, not taken with a camera. It is "
-    "not run on JPEG files. Treat a reaction as a reason to look closer, not as a finding."
+    "colour photos that never were it can be badly wrong (it reacted to every scanned-film "
+    "photo we tried and to three in four of a set of high-resolution PNG photos), so it "
+    "first looks for the 8×8 grid a JPEG save leaves and skips colour photos without one. "
+    "A photo shrunk after it was saved as a JPEG often loses that grid and is skipped too. "
+    "It is not run on JPEG files. Treat a reaction as a reason to look closer, not as a "
+    "finding."
 )
 
 
@@ -1600,7 +1609,8 @@ Only the learned detector sees it, and only on photos like the ones it learned f
 1,000 such photos it caught about half of LSB matching at 0.2 bits per pixel, few adaptive
 payloads below 0.4, and reacted to about 2 clean photos in 100. It works best on photos that
 were a JPEG once. On colour photos that never were, it reacted to every scanned-film photo we
-tried and to three in four of a set of high-resolution PNG photos. That is why it is off
+tried and to three in four of a set of high-resolution PNG photos, so it now skips colour
+photos that show no trace of the 8×8 grid a JPEG save leaves. That is why it is off
 unless you tick it and never decides on its own. JPEG-domain tools
 such as F5, J-UNIWARD and 2PAC's own Adaptive JPEG work on data no test here reads. A clean
 result is not proof that nothing is there, and a high score is a reason to look closer, not
@@ -2081,7 +2091,8 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     det_learned = gr.Checkbox(
                         value=False, label="Also run the learned detector",
                         info="Sees LSB matching and adaptive hiding, but is only reliable on "
-                             "photos like the ones it was trained on. It never decides alone.")
+                             "photos like the ones it was trained on. Colour photos that never "
+                             "were a JPEG are skipped. It never decides alone.")
                     det_btn = gr.Button("Analyse", variant="primary")
                     with gr.Row():
                         det_orig = gr.Image(label="The image", height=200, format="png",

@@ -35,6 +35,11 @@ licence), both with data hidden by 2PAC itself.
 kind of photo misjudges another (the greyscale model flags nearly half of
 clean colour photos), and like every learned detector these are least
 reliable on screenshots, drawings and heavily edited images.
+
+The colour model was learned from photos that had all been JPEGs, and it
+flags most colour photos that never were. ``was_jpeg`` looks for the 8x8
+grid of rounded-away frequencies a JPEG save leaves behind, so RAT Finder
+can skip such photos instead of raising a false alarm.
 """
 import os
 from typing import Optional
@@ -320,3 +325,58 @@ def limit(sensitivity: str = 'medium', kind: str = 'grey') -> Optional[float]:
         return None
     limits = m.info.get('limits', {})
     return limits.get(sensitivity, limits.get('medium'))
+
+
+# --- Has the photo been through a JPEG? ----------------------------------
+#
+# The colour model is reliable only on photos that were a JPEG at some point
+# (benchmarks/README.md): on photos that never were, such as film scans, it
+# flags most clean ones. A JPEG stores each 8 x 8 block of pixels as
+# frequencies rounded to a step, and the fine-detail frequencies mostly to
+# zero. Decoded back to pixels, the image still shows this: computed on the
+# same 8 x 8 grid, many fine-detail values sit near zero; on any other grid
+# position, few do. The score is how far the best of the 64 grid positions
+# stands above the typical one.
+
+def _dct_matrix() -> np.ndarray:
+    k = np.arange(8)
+    m = np.cos(np.pi * (2 * k[None, :] + 1) * k[:, None] / 16) * np.sqrt(2 / 8)
+    m[0] /= np.sqrt(2)
+    return m
+
+
+_DCT8 = _dct_matrix()
+_FINE = np.add.outer(np.arange(8), np.arange(8)) >= 5      # frequencies u + v >= 5
+JPEG_GRID_SIDE = 512            # measured on the centre of the image
+# Photos that never were a JPEG scored at most 0.009 (Kodak, DIV2K and
+# BOSSbase); photos saved as a JPEG at quality 75 to 98, with or without data
+# hidden afterwards, at least 0.027 (benchmarks/README.md).
+JPEG_HISTORY_LIMIT = 0.02
+
+
+def jpeg_grid_score(pixels: np.ndarray) -> float:
+    """How strongly the image shows an 8 x 8 JPEG grid: about 0 for a photo
+    that never was a JPEG, 0.03 to 0.6 for one that was."""
+    y = np.asarray(pixels, dtype=np.float64)
+    if y.ndim == 3:
+        y = y[..., 0] * 0.299 + y[..., 1] * 0.587 + y[..., 2] * 0.114
+    h, w = y.shape
+    ch, cw = min(h, JPEG_GRID_SIDE + 8), min(w, JPEG_GRID_SIDE + 8)
+    if ch < 32 or cw < 32:
+        return 0.0
+    y = y[(h - ch) // 2:(h - ch) // 2 + ch, (w - cw) // 2:(w - cw) // 2 + cw] - 128.0
+    shares = np.empty(64)
+    for n in range(64):
+        oy, ox = divmod(n, 8)
+        part = y[oy:, ox:]
+        hb, wb = part.shape[0] // 8, part.shape[1] // 8
+        blocks = part[:hb * 8, :wb * 8].reshape(hb, 8, wb, 8).transpose(0, 2, 1, 3)
+        coeffs = np.einsum('ij,abjk,lk->abil', _DCT8, blocks, _DCT8)
+        shares[n] = (np.abs(coeffs[..., _FINE]) < 0.5).mean()
+    best = int(np.argmax(shares))
+    return float(shares[best] - np.median(np.delete(shares, best)))
+
+
+def was_jpeg(pixels: np.ndarray) -> bool:
+    """True when the image shows the grid a JPEG leaves (``jpeg_grid_score``)."""
+    return jpeg_grid_score(pixels) >= JPEG_HISTORY_LIMIT
