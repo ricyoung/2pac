@@ -780,6 +780,11 @@ HIDE_RESULT_LABEL = "Result: download this PNG"
 HIDE_EMPTY = ("The finished image appears here, next to a map of every pixel that changed.")
 
 
+def _empty(text):
+    """The marked-out space where a tab's result will appear."""
+    return f'<div class="tp-empty">{text}</div>'
+
+
 def capacity_note(image, method_name, bits):
     """One line under the method choice: how much this photo holds that way."""
     if image is None:
@@ -1731,6 +1736,8 @@ theme = gr.themes.Base(
     checkbox_label_background_fill_dark="#10273B",
     checkbox_label_background_fill_selected="#D9E8F5",
     checkbox_label_background_fill_selected_dark="#0D406F",
+    checkbox_label_border_width="1px",
+    checkbox_label_border_width_dark="1px",
     checkbox_label_border_color="#93A6B2",
     checkbox_label_border_color_dark="#3A5E7C",
     checkbox_label_border_color_selected="#1561A8",
@@ -1863,6 +1870,24 @@ APP_CSS = """
 .stamp-warn { color: var(--tp-warn); }
 .stamp-bad { color: var(--tp-bad); }
 
+/* Text boxes show a scrollbar only when the text overflows, in the page's colours */
+.gradio-container textarea { overflow-y: auto !important; scrollbar-width: thin;
+  scrollbar-color: var(--tp-rule) transparent; }
+
+/* Start: the options column fills the row, the button sits on its bottom edge */
+.tp-fill, .tp-fill label { display: flex; flex-direction: column; }
+.tp-fill label, .tp-fill .input-container { flex: 1 1 auto; }
+.tp-fill .input-container { align-items: stretch; }
+.tp-fill textarea { height: auto !important; }
+.tp-controls > .form { flex: 1 1 auto !important; }
+.tp-controls > .form > .block { height: 100% !important; }
+/* The read-back is a line of text, not a full-width panel */
+.tp-measure .code_wrap { max-width: 72ch; }
+
+/* Where a result will appear, before there is one */
+.tp-empty { border: 1px dashed var(--tp-rule); border-radius: 2px; padding: 1.5rem 1.25rem;
+  min-height: 10rem; display: flex; align-items: center; color: var(--tp-quiet); }
+
 /* Tabs: the task names are the navigation, so give them room */
 .gradio-container .tab-container button, .gradio-container .tab-nav button {
   font-size: 1rem; font-weight: 600; }
@@ -1887,9 +1912,10 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
         with gr.Tab("Start", id="start"):
             gr.Markdown(START_INTRO)
             with gr.Row(equal_height=True):
-                demo_secret = gr.Textbox(label="Your message", lines=4, max_lines=4,
-                                         max_length=2000, value=DEMO_SECRET, scale=5)
-                with gr.Column(scale=4, min_width=280):
+                demo_secret = gr.Textbox(label="Your message", lines=3, max_lines=6,
+                                         max_length=2000, value=DEMO_SECRET, scale=5,
+                                         elem_classes="tp-fill")
+                with gr.Column(scale=4, min_width=280, elem_classes="tp-controls"):
                     demo_place = gr.Radio(list(DEMO_PLACEMENTS), value=DEMO_PLACEMENTS[0],
                                           label="Where the changes go")
                     demo_btn = gr.Button("Hide it in the photo", variant="primary")
@@ -1909,7 +1935,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     demo_plate = gr.Image(value=_HERO[2], label="Map of the changed pixels",
                                           show_label=False, format="png", interactive=False,
                                           buttons=["fullscreen"], elem_classes="frame")
-            demo_out = gr.Markdown(_HERO[3])
+            demo_out = gr.Markdown(_HERO[3], elem_classes="tp-measure")
             for trigger, visibility in ((demo_btn.click, "public"), (demo_secret.submit, "private"),
                                         (demo_place.change, "private")):
                 trigger(fn=start_here_demo, inputs=[demo_secret, demo_place],
@@ -1925,15 +1951,18 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                     go_detect = gr.Button("Check an image for hidden data")
 
         with gr.Tab("Hide", id="hide"):
-            with gr.Row():
+            with gr.Row(equal_height=True):
                 with gr.Column(scale=5, min_width=320):
-                    hide_in = gr.Image(label="Photo to hide it in", type="numpy", height=280,
+                    hide_in = gr.Image(label="Photo to hide it in", type="numpy", height=240,
                                        format="png", sources=["upload", "clipboard"])
                     hide_sample = gr.Button("Use the sample photo", size="sm")
+                with gr.Column(scale=6, min_width=320):
                     hide_text = gr.Textbox(label="Text to hide", lines=4, max_lines=8,
                                            placeholder="Type or paste the message")
                     hide_file = gr.File(label="Or a file to hide instead of the text",
                                         type="filepath", height=120)
+            with gr.Row():
+                with gr.Column(scale=5, min_width=320):
                     hide_pass = gr.Textbox(
                         label="Password", type="password",
                         info="Without one, anyone who knows 2PAC can find and read what you hide.")
@@ -2016,7 +2045,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                               visible=False)
                     ext_btn = gr.Button("Extract", variant="primary")
                 with gr.Column(scale=6, min_width=320):
-                    ext_out = gr.Markdown("Whatever is hidden in the image appears here.")
+                    ext_out = gr.Markdown(_empty("Whatever is hidden in the image appears here."))
                     ext_file = gr.File(label="Extracted file", interactive=False, visible=False)
 
             def _lsb_options(method_name):
@@ -2063,7 +2092,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                            buttons=["fullscreen"], elem_classes="frame",
                                            min_width=140)
                 with gr.Column(scale=7, min_width=320):
-                    det_out = gr.Markdown("The verdict and the result of each test appear here.",
+                    det_out = gr.Markdown(_empty("The verdict and the result of each test appear here."),
                                           elem_classes="tp-wide")
 
             def _detect_ui(file_obj, sensitivity, learned):
@@ -2092,7 +2121,7 @@ with gr.Blocks(title="2PAC + RAT Finder") as demo:
                                           info="Slower. Finds damage in files that still open.")
                     val_btn = gr.Button("Check", variant="primary")
                 with gr.Column(scale=7, min_width=320):
-                    val_out = gr.Markdown("The result for each file appears here.")
+                    val_out = gr.Markdown(_empty("The result for each file appears here."))
                     val_table = gr.Dataframe(headers=["File", "Status", "Problem", "What to do"],
                                              datatype=["str", "str", "str", "str"],
                                              visible=False, wrap=True)
