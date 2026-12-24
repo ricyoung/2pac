@@ -1,6 +1,6 @@
 ---
 title: 2PAC + RAT Finder
-emoji: 🔫
+emoji: 🔍
 colorFrom: purple
 colorTo: blue
 sdk: gradio
@@ -9,6 +9,13 @@ app_file: app.py
 python_version: 3.11
 pinned: false
 license: openrail
+short_description: Hide data in images, and find data hidden in them
+tags:
+  - steganography
+  - steganalysis
+  - image-forensics
+  - security
+  - education
 ---
 
 # 2PAC + RAT Finder
